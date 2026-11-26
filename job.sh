@@ -411,4 +411,10 @@
 #   MODE=build VBS="0.1 0.3" CODE=$PWD/dist_dev27 sbatch envs/daint/hier_gate_12nm.sbatch       # done (job 5462594, 18:31: 555 / 494 s, bases 264 / 250 s; T = reuse to 1e-10)
 # Source-drain bias on the same bases (user, 2026-11-26): dV = V(0.2, VDS) - V(0.2, 0.4) = -(VDS - 0.4) on the drain and the right lead face
 # -> Sigma_R of the 0.4 lead at E + VDS - 0.4 (OBC shift_R, Beyn), Sigma_L / injection / bases reused
-#   VBS=0.2 VDSS="0.1 0.2 0.3 0.5" CODE=$PWD/dist_dev28 sbatch --job-name=hier-bias envs/daint/hier_gate_12nm.sbatch   # submitted (job 5463970, 6 nodes, debug)
+#   VBS=0.2 VDSS="0.1 0.2 0.3 0.5" CODE=$PWD/dist_dev28 sbatch --job-name=hier-bias envs/daint/hier_gate_12nm.sbatch   # done (job 5463970, 18:31: Vds 0.1 / 0.2 / 0.3 / 0.5 in 317 / 235 / 233 / 245 s, its 24..49, all converged)
+# Self-contained single-GPU hierarchy qtx_ms/hier/single.py (user, 2026-11-26): readable twin of hier.run (folded OBC, btrep bottom, one process)
+#   results_ms/single/smoke_cpu.sh                              # mont-fort15 CPU smoke test, 2808a, 2-point contour: single vs hier.run (1 rank)
+#   CODE=$PWD/dist_dev29 sbatch envs/daint/single_2808a.sbatch  # daint, 1 GH200: 2808a, 11 energies, single vs hier.run (1 rank) vs exact T: done (job 5465267, 4:24): N 7335/4283/1776 = hier.run, T = hier.run to 6e-12, its equal (+-1), max rel dT exact 1.3e-6; 7 s per energy (hier.run 1 rank 2 s: S0 2.8 s, Sigma per energy)
+# qtxmg release (user, 2026-11-26): Sigma / injection in setup, windows filled on the GPU, Beyn OBC (default); release/qtxmg from qtx_ms
+#   sh workflows/release_qtxmg.sh build                         # refresh release/qtxmg/src from qtx_ms, sdist + wheel to release/qtxmg/dist
+#   A=$(sbatch --parsable envs/daint/qtxmg_release_test.sbatch); PART=ref CODE=$PWD/dist_dev30 sbatch --dependency=afterany:$A envs/daint/qtxmg_release_test.sbatch   # done (jobs 5465332 4:52, 5465333 2:55; table failed on the no-channel entry, made locally): setup.sh 49 s; beyn T = hier.run beyn to <= 7e-12, its equal, setup 104 s (Sigma 78 s), 1.5-2.3 s per energy; folded T = exact to 1.3e-6, 1.7-2.6 s per energy (first version 7 s)

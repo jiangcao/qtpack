@@ -32,7 +32,35 @@ cut, e.g. "slab level 1, cut 1e-8", "slab level 2, cut 5e-14" (the direct level-
 λ_400 = 1e-14…6e-14, + end-slab lead RMS, N 1636), never just "DMMS". Global ρ decays much faster than local ρ:
 slab 1 level 2 keeps 322 vectors at 1e-10 (level 1: 1159), 220 at 1e-6 (level 1: 352).
 
-## Method and key equations
+## Solver equations as implemented in `qtx_ms.hier` (current solver, checked against the code 2026-11-26)
+Per energy z = E + iη: Σ_s = Σ_s(z), every operator at E = Re z. k = level (0 = fine), w/g = window, q = contour point.
+- Outer: right-preconditioned FGMRES, no restart (m = `--maxit`), **x0 = 0** (`--slow`: x0 = slow(b)), b = injection
+  columns on the left-face rows, A = E·S − H − Σ_L − Σ_R (complex128); a column stops at est ≤ tol·‖b‖.
+- M⁻¹ = one multiplicative V(1,1)-cycle (`levels.prec`, `coarse`), NOT the balancing form of the section below:
+    z₁ = S₀r;  z₂ = z₁ + P₁C₁P₁ᵀ(r − Az₁);  M⁻¹r = z₂ + S₀(r − Az₂)
+    I − C_kA_k = (I − S_kA_k)(I − P_{k+1}C_{k+1}P_{k+1}ᵀA_k)(I − S_kA_k),  C_K = A_K⁻¹ exact.
+  Below the fine operator (P, Pᵀ, A_k, S_k) complex64; bottom LU complex128.
+- Transfers: P₁ = blockdiag_I U₁,I (fine core I); P_k = blockdiag_I U_k,I (rows = level-(k−1) coefficients of kids(I));
+  restriction Pᵀ (U real, = P†).
+- Galerkin (real, energy independent): S₁[I,J] = U₁,Iᵀ S[core_I,core_J] U₁,J; S_k[I,J] = U_k,Iᵀ S_{k−1}[kids I,kids J] U_k,J;
+  H likewise. Face rows Y₁ = P₁|face, Y_k = Y_{k−1}U_k.
+  A_k = E·S_k − H_k − Y_kᵀΣ_LY_k − Y_kᵀΣ_RY_k = P_kᵀA_{k−1}P_k exactly; no CAP in A_k.
+- CAP of a window: p_a = clip((d − (d_a − min d_a))/d, 0, 1)² (d_a = distance to the nearest atom outside, minimum image),
+  C_w = s·D S_ww D, D = diag √p; level k: C_k,w = R_kᵀC_wR_k, R_k = P₁⋯P_k on the ramp orbitals.
+- Smoothers = RAS, one application, core/parent rows of the window inverse:
+    fine:    M_w = E·S_ww − H_ww + iC_w − Σ_s[face∩w];     S₀r = Σ_w E_{c_w}[M_w⁻¹]_{c_w,w} r_w
+    level k: M_k,g = A_k[g,g] + iC_k,g (g = blocks coupled to the parents, within `--halo` in x);
+             S_kr = Σ_g E_{p_g}[M_k,g⁻¹]_{p_g,g} r_g
+- Bases (contour z_q, weights w_q from `--mu`, `--npts`):
+    level 1: M(z) = z·S_ww − H_ww + iC_w − Σ_s(z)[face] (no Σ with `--obc closed`), core c folded:
+             [M⁻¹]_cc = (M_cc − M_ce M_ee⁻¹ M_ec)⁻¹,  ρ = −(1/π) Im Σ_q w_q [M(z_q)⁻¹]_cc, symmetrized;
+             U₁,I = eigenvectors of ρ with λ > cut₁ (largest first).
+    k → k+1: M(z) = z·S_k[g,g] − H_k[g,g] + iC_k,g − Y_gᵀΣ_s(z)Y_g, parents' rows p folded the same way;
+             U_{k+1},I = eigenvectors of ρ[I,I] (per parent I, its diagonal sub-block) with λ > cut_{k+1}.
+- Bottom (`--bottom bt`): slabs = x positions of A_K (joined if blocks couple farther); domains factored by
+  T_a = D_a − L_{a−1}T_{a−1}⁻¹U_{a−1}; separator system D_s + Σ_d(−A_sd A_dd⁻¹ A_ds) on one rank; logged `bottom_res`.
+
+## Method and key equations (original two-level formulation, `twolevel`; not what `hier` runs)
 Per energy E:
 - Fine operator: A(E) = E·S − H − Σ_L(E) − Σ_R(E)   (S = I in effective mass / orthogonal TB)
 - Solve A ψ = b with QTBM injection b = Γ_L^{1/2} columns (propagating channels only);
