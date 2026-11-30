@@ -418,3 +418,45 @@
 # qtxmg release (user, 2026-11-26): Sigma / injection in setup, windows filled on the GPU, Beyn OBC (default); release/qtxmg from qtx_ms
 #   sh workflows/release_qtxmg.sh build                         # refresh release/qtxmg/src from qtx_ms, sdist + wheel to release/qtxmg/dist
 #   A=$(sbatch --parsable envs/daint/qtxmg_release_test.sbatch); PART=ref CODE=$PWD/dist_dev30 sbatch --dependency=afterany:$A envs/daint/qtxmg_release_test.sbatch   # done (jobs 5465332 4:52, 5465333 2:55; table failed on the no-channel entry, made locally): setup.sh 49 s; beyn T = hier.run beyn to <= 7e-12, its equal, setup 104 s (Sigma 78 s), 1.5-2.3 s per energy; folded T = exact to 1.3e-6, 1.7-2.6 s per energy (first version 7 s)
+# Multi-GPU qtxmg (qtx_ms/qtxmg: backend, comm, device, structure, obc, krylov, hierarchy, run) in release/qtxmg 0.2.0, with its test suite
+# (release/qtxmg/tests: pytest unit tests, mpi_check.py, regression/ on daint vs ref/{2808a,6nm,12nm}.json) (user, 2026-11-26):
+#   (cd release/qtxmg && PYTHONPATH=src ../../.venv/bin/python -m pytest -q tests)       # mont-fort15: 19 passed (6 s)
+#   (cd release/qtxmg && PYTHONPATH=src mpiexec -n 4 ../../.venv/bin/python tests/mpi_check.py cpu)   # PASS, |dT| 1e-14 vs one rank
+#   results_ms/qtxmg/smoke_cpu.sh                          # mont-fort15 CPU, 2808a 2-point contour: single vs qtxmg.run 1 / 3 ranks
+#   sh workflows/release_qtxmg.sh build                    # release/qtxmg/dist/qtxmg-0.2.0.tar.gz -> daint release/qtxmg-0.2.0
+#   daint: A=$(sbatch --parsable envs/daint/qtxmg_suite.sbatch)                                  # 5465434: setup, pytest, mpi_check cpu/mpi/nccl, 2808a 4 GPUs
+#          PART=6nm sbatch --dependency=afterany:$A envs/daint/qtxmg_suite.sbatch                 # 5465435: 6 nm 4 GPUs vs hier 5456734
+#          C=$(sbatch --parsable envs/daint/qtxmg_inputs_12nm.sbatch)                             # 5465437: 12 nm prep -> qtxmg input set
+#          PART=12nm sbatch --dependency=afterok:$C --nodes=2 --partition=normal --time=01:00:00 --uenv=prgenv-gnu/24.11:v1 envs/daint/qtxmg_suite.sbatch   # 5465438: vs hier 5457798
+#   output: .tools/qtxmg-suite-<job>.out, results_ms/daint/qtxmg_suite/regress_<dev>_<job>.{log,json}
+#   results (2026-11-26): 5465434 PASS (pytest 19, mpi_check cpu/mpi/nccl |dT| <= 7e-15, 2808a T = ref to 6e-12, setup 40 s, 0.7 s per energy);
+#   5465435 6 nm T = hier 5456734 to 6e-12, its <= ref (PASS with the one-sided its check); 5465437 failed (import), resubmitted as 5465484 (12 nm inputs)
+#   + 5465485 (12 nm regression), both moved to debug (user)
+# --dV (potential change on cached bases, drain step -> Sigma_R(z - c)) ported into qtxmg single and run (user, 2026-11-26): 25 unit tests pass;
+#   base suite resubmitted on daint (debug) when a debug slot frees: sbatch envs/daint/qtxmg_suite.sbatch
+#   5465574 (base suite with --dV): pytest 25 passed, mpi_check cpu/mpi/nccl PASS, 2808a PASS; 5465484 12 nm inputs converted (12 min, 18 GB,
+#   identical H, S); 5465485 12 nm FAILED at the level-1 basis merge (pickled allgather > 2 GB: MPI Invalid argument) -> MPIComm.merge
+#   byte-packed chunked Bcast; read_inputs also reads qtx_modespace prep folders (prep.json) -> 12 nm reads cache_daint/12nm/prep directly:
+#   PART=12nm sbatch --nodes=2 --partition=debug --time=00:30:00 --uenv=prgenv-gnu/24.11:v1 envs/daint/qtxmg_suite.sbatch   # 5465624
+#   cache_daint/12nm/qtxmg_inputs (18 GB converted copy) deleted on daint (user, 2026-11-26)
+# qtxmg 0.2.0 = qtx_ms.hier as it is + pruned dev modules (workflows/prune_release.py, release_tests.py; user, 2026-11-26); daint debug:
+#   5465791 base PASS (pytest 27, nccl_probe, 2808a T <= 4e-12); 5465792 9072a PASS (exact T, <= 2e-13); 5465808 21600a PASS (<= 1.2e-11);
+#   5465815 6nm, 5465824 12nm; potential sweep 12 nm OFF (gate Vb 0.1/0.3/0.0, drain Vds 0.1..0.5 on the Vb 0.2 bases, vs 5461684/5462593/5463970):
+#   PART=sweep sbatch --partition=debug --nodes=6 --uenv=prgenv-gnu/24.11:v1 envs/daint/qtxmg_suite.sbatch
+#   5465815 6nm PASS (T <= 6e-12, its <= ref); 5465824 12nm OOM at +0.50 (108 columns), rerun 5465900: T <= 7e-12, N equal, +0.50 its
+#   143..147 vs ref 140..144 (FAIL on --its 2 only); 5465848 sweep: examples/vb*/inputs/potential.npy missing, rerun 5465911 PASS (dT <= 4e-9 rel)
+# 12 nm regression reference moved to merge cuts 1e-7 (user, 2026-11-27): ref/12nm.json = hier 5458089 (up y:1e-7,x:1e-7, N 248938/243358/118024,
+#   its +0.15/+0.30/+0.50 25..26/28..29/49..51); old cuts-1e-5 reference kept as ref/12nm_c1e-5.json; suite cache cache_daint/qtxmg_regress/12nm_c1e-7
+#   PART=12nm sbatch --nodes=2 --partition=debug --time=00:30:00 --uenv=prgenv-gnu/24.11:v1 envs/daint/qtxmg_suite.sbatch   # 5468508: running since 07:05 (debug, 2 nodes)
+# Strong scaling of qtxmg 0.2.0 (user, 2026-11-27): regress.sbatch per GPU count, fresh cache (Sigma + bases built, deleted after), normal queue
+#   DEV=6nm GPUS=g sbatch envs/daint/qtxmg_scaling.sbatch (g = 1, 2, 4), DEV=6nm sbatch --nodes=n --uenv=prgenv-gnu/24.11:v1 ... (n = 2, 4)
+#     # 5468510 / 5468511 / 5468512 (1 / 2 / 4 GPUs): running since 07:12; 5468513 (8) done (289 s, PASS); 5468514 (16) done (215 s, PASS)
+#   DEV=12nm sbatch --nodes=n --uenv=prgenv-gnu/24.11:v1 envs/daint/qtxmg_scaling.sbatch (n = 2, 4, 6, 8)   # 5468515 / 5468516 / 5468517 / 5468518: running since 07:12
+#   DEV=3nm (= 21600a) GPUS=1,2,4 / --nodes=2, --time=00:30:00                                              # 5468519..5468521 / 5468522: done, all PASS; total 316 / 177 / 105 / 76 s (1 / 2 / 4 / 8 GPUs)
+#   table: python envs/daint/scaling_table.py results_ms/daint/qtxmg_scaling
+# 2026-11-27: 2 x 2 merges (--up xy:CUT, qtx_ms/hier/plan.py), 6 nm, 4 GPUs, cuts 1e-5, deepest level exact; code snapshot dist_dev31 on daint
+#   UP=xy:1e-5                      CODE=$PWD/dist_dev31 sbatch -p debug -t 00:30:00 envs/daint/hier_xy.sbatch   # job 5471043 (debug)
+#   UP=xy:1e-5,xy:1e-5              CODE=$PWD/dist_dev31 sbatch -p debug -t 00:30:00 envs/daint/hier_xy.sbatch   # job 5471044 (debug)
+#   UP=y:1e-5,x:1e-5,y:1e-5,x:1e-5  CODE=$PWD/dist_dev31 sbatch -p debug -t 00:30:00 envs/daint/hier_xy.sbatch   # job 5471329 (control, debug)
+#   UP="4x4:1e-5 y:1e-12,x:1e-5"   CODE=$PWD/dist_dev32 sbatch -p debug -t 00:30:00 envs/daint/hier_xy.sbatch   # job 5471403: one 4x4 merge vs xy,xy; y kept whole then x
+#     done: 5471043 xy:1e-5 N 124468/58636, its +0.50 40..46 (26.3 s); 5471044 xy,xy N .../23638, its 46..53 (30.7 s); ref y,x 72..80 (47.2 s)
