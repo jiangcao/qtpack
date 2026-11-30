@@ -28,10 +28,19 @@ class Level:
         return [(i, int(j)) for i in sorted(s) for j in self.nbr[i] if i <= j and int(j) in s]
 
 
+def merge_factors(axis):
+    """Blocks joined along (x, y) by one merge: x, y = pairs, xy = 2 x 2, NxM = N along x times M along y (e.g. 4x4)."""
+    if axis in ("x", "y", "xy"):
+        return {"x": (2, 1), "y": (1, 2), "xy": (2, 2)}[axis]
+    cx, cy = (int(v) for v in axis.split("x"))
+    return cx, cy
+
+
 def merge(L, axis, halo):
-    """The level of pairs of L along axis; fills L.wins with the windows around the pairs (x halo in blocks, None: all coupled)."""
+    """The level of pairs of L along axis x or y, or of cx x cy blocks (axis xy = 2x2, NxM); fills L.wins with the windows around the pairs (x halo in blocks, None: all coupled)."""
     ix, iy = L.grid
-    key = (ix // 2) * 100000 + iy if axis == "x" else ix * 100000 + iy // 2
+    cx, cy = merge_factors(axis)
+    key = (ix // cx) * 100000 + iy // cy
     kids = [np.where(key == v)[0] for v in np.unique(key)]
     first = np.array([ks[0] for ks in kids])
     par = np.empty(L.n, int)
@@ -39,7 +48,7 @@ def merge(L, axis, halo):
         par[ks] = c
     M = np.zeros((len(kids), L.n), np.int32)
     M[par, np.arange(L.n)] = 1
-    N = Level(L.k + 1, kids, (ix[first] // 2, iy[first]) if axis == "x" else (ix[first], iy[first] // 2),
+    N = Level(L.k + 1, kids, (ix[first] // cx, iy[first] // cy),
               (M @ L.G.astype(np.int32) @ M.T) > 0, L.owner[first], par[L.of_core])
     grp = {}
     for c, ks in enumerate(kids):

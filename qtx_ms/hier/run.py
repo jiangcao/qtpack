@@ -23,7 +23,7 @@ def parse(argv=None):
     p.add_argument("--cap-split", default="", help="strips per periodic transverse axis, e.g. 4,1")
     p.add_argument("--cap-tov", type=float, default=6.0)
     p.add_argument("--cut", type=float, default=1e-5, help="cut of the level 1 rho eigenvalues")
-    p.add_argument("--up", default="", help="merges AXIS:CUT,... (not with --schwarz)")
+    p.add_argument("--up", default="", help="merges AXIS:CUT,... AXIS x, y, xy (2 x 2 blocks) or NxM (e.g. 4x4) (not with --schwarz)")
     p.add_argument("--obc", default="folded", choices=["folded", "beyn", "beyn-real", "closed"], help="lead Sigma: folded lead at E + i eta, Beyn on the "
                    "periodized lead at every z, Beyn at the real energies only (contour folded: the same bases), or closed: no Sigma at "
                    "any z, right-hand sides = identity on the left contact face (columns of G_c = (E S - H)^-1; no T)")
