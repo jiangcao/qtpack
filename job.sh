@@ -460,3 +460,9 @@
 #   UP=y:1e-5,x:1e-5,y:1e-5,x:1e-5  CODE=$PWD/dist_dev31 sbatch -p debug -t 00:30:00 envs/daint/hier_xy.sbatch   # job 5471329 (control, debug)
 #   UP="4x4:1e-5 y:1e-12,x:1e-5"   CODE=$PWD/dist_dev32 sbatch -p debug -t 00:30:00 envs/daint/hier_xy.sbatch   # job 5471403: one 4x4 merge vs xy,xy; y kept whole then x
 #     done: 5471043 xy:1e-5 N 124468/58636, its +0.50 40..46 (26.3 s); 5471044 xy,xy N .../23638, its 46..53 (30.7 s); ref y,x 72..80 (47.2 s)
+# 2026-12-12 (user): local CI (ci/, branch ci): code snapshot of a commit tested on attelas1 (over ssh, 1 GH200) or daint (sbatch, 4 GH200)
+#   ci/ci.sh [-t attelas1|attelas2|daint] [-r REF | -w] [-s unit,release,mpi,regress] [-d]; ci/ci.sh -t daint --wait ID
+#   results: results_ms/ci/<ID>/, results_ms/ci/history.tsv
+#   main b2d38df on attelas1: unit PASS (153 passed, 15 skipped, 418 s); release PASS (98 s); regress 2808a PASS (T <= 7e-12 vs ref, N equal, its <= ref + 1; 177 s)
+#   main b2d38df on daint (job 5615581, debug, 1 node): unit PASS (885 s), release PASS (137 s), mpi cpu/mpi/nccl PASS (379 s),
+#   regress 2808a 4 GPUs PASS (T <= 6e-12, 50 s); job 24 min. Default for daint CI: normal partition, 1 h (user, 2026-12-12)
