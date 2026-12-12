@@ -460,3 +460,12 @@
 #   UP=y:1e-5,x:1e-5,y:1e-5,x:1e-5  CODE=$PWD/dist_dev31 sbatch -p debug -t 00:30:00 envs/daint/hier_xy.sbatch   # job 5471329 (control, debug)
 #   UP="4x4:1e-5 y:1e-12,x:1e-5"   CODE=$PWD/dist_dev32 sbatch -p debug -t 00:30:00 envs/daint/hier_xy.sbatch   # job 5471403: one 4x4 merge vs xy,xy; y kept whole then x
 #     done: 5471043 xy:1e-5 N 124468/58636, its +0.50 40..46 (26.3 s); 5471044 xy,xy N .../23638, its 46..53 (30.7 s); ref y,x 72..80 (47.2 s)
+# 2026-12-04 (user): Chebyshev + Woodbury preconditioned GMRES prototype (qtx_ms/chebprec.py); notes/DECISIONS.md 2026-12-04
+#   python -m qtx_ms.run_cheb --L 10 --forms free,exact,nowb,none --ptol 0.1          # effective mass, tortin4 /scratch/jiacao/qtpack_cheb
+#   python -m qtx_ms.run_cheb_tb --inputs inputs/si3x5_sp3d5s --sigma-cache /scratch/jiacao/... --dE 0.1 --eta 0.3,1.0 --forms exact,free --ncol 2
+#   CODE=$PWD/cheb_dev1 sbatch -p debug -t 00:30:00 envs/daint/cheb_2808a.sbatch       # 5533119: MoS2/HfO2 2808a, 1 GPU, timeout after Ec + 0.15
+# 2026-12-11 (user): Chebyshev polynomial / shifted cuDSS solve as the fine smoother inside hier (qtx_ms/hier/cheb.py, qtx_ms/cudss.py);
+#   attelas2 (1 GH200), repo via /usr/scratch/zijin/jiacao/qtpack, caches attelas2:/scratch/jiacao/qtpack_chebsm; notes/DECISIONS.md 2026-12-11
+#   cd /usr/scratch/zijin/jiacao/qtpack && nohup sh results_ms/cheb_smoother/queue_2808a.sh > results_ms/cheb_smoother/queue.log 2>&1 &   # 11 runs, done
+#   sh results_ms/cheb_smoother/queue_direct.sh       # whole device by cuDSS: 2808a (exact), 6 nm (exact32, DE6=0.30,0.50 MAXIT6=40 CHUNK6=5), done
+#   python3 results_ms/cheb_smoother/table.py         # its / dT / times of every run

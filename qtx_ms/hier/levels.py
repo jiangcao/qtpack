@@ -11,6 +11,7 @@ from .fine import Fine, _xp, c2, inverse_rows, r2
 from .obc import contours
 from .plan import Plan, swap
 from .slow import Slow
+from .cheb import ChebSmoother, ShiftedDirect
 
 F4, C8 = np.float32, np.complex64
 
@@ -83,6 +84,7 @@ class Hier:
         right one (another drain bias: Sigma_R at a shifted energy, OBC shift_R = -dV there)."""
         self.dev, self.sw, self.comm, self.obc, self.log = dev, sw, comm, obc, log
         self.slow, self.slow_par = None, None                          # slow-mode coarse level: (m, q, rounds), with schwarz
+        self.cheb, self.C = None, None                                 # polynomial fine smoother: dict(mode, eta, tol, deg, woodbury, rank_tol)
         self.bottom_kind, self.bottom_res = "bt", None              # deepest level: "bt" distributed / "btrep" replicated block-tridiagonal LU, "dense"
         self.bplan, self.bottom_gb, self.bottom_dom = None, None, None
         self.geo = mb.Geometry(inp["xyz"], inp["meta"].get("periodic"))
@@ -446,8 +448,20 @@ class Hier:
         self.fine.set_energy(E, Sig)
         self.tick("fine operator", t)
         t = time.time()
-        self.S0 = self.fine.smoother(E, Sig)
+        cb = self.cheb
+        self.S0 = self.fine.smoother(E, Sig) if cb is None or cb["mode"] != "cheb" else None
         self.tick("S0", t)
+        if cb is not None:
+            t = time.time()
+            if cb["tol"] in ("exact", "exact32"):
+                self.C = None
+                self.C = ShiftedDirect(self.fine, E, Sig, self.comm, cb["eta"], keep=getattr(self, "_direct", None), log=self.log,
+                                       single=cb["tol"] == "exact32")
+                self._direct = self.C
+            else:
+                self.C = ChebSmoother(self.fine, E, Sig, self.comm, cb["eta"], cb["tol"], cb["deg"], cb["woodbury"], cb["rank_tol"], log=self.log)
+            self.S0 = self._fine_smoother(cb["mode"], self.S0, self.C)
+            self.tick("cheb setup", t)
         if self.slow_par:
             t = time.time()
             self.slow = Slow(self.fine, self.S0, self.fine.part, self.comm, *self.slow_par, log=self.log)
@@ -469,6 +483,20 @@ class Hier:
             self.tick("level smoothers", t)
             del A, sg
             gpu.free()
+
+    def _fine_smoother(self, mode, ras, C):
+        """Fine smoother with the polynomial C: alone ("cheb") or one step of each, multiplicative ("ras+cheb": RAS first)."""
+        if mode == "cheb":
+            S = C
+        else:
+            first, second = (ras, C) if mode == "ras+cheb" else (C, ras)
+
+            def S(r):
+                z = first(r)
+                return z + second(r - self.fine @ z)
+        S0 = lambda r: S(r)
+        S0.gb = (ras.gb if ras is not None else 0.0) + (C.F.nbytes / 2 ** 30 if C.F is not None else 0.0)
+        return S0
 
     def _operator(self, k, A, sg):
         xp, L, part, ex, off = _xp(), self.lv[k], self.part[k], self.halo[k], self.off[k]

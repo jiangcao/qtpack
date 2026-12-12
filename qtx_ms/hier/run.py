@@ -34,6 +34,13 @@ def parse(argv=None):
     p.add_argument("--schwarz", action="store_true", help="no coarse level: the preconditioner is one application of S_0")
     p.add_argument("--slow", default="", help="M,Q,ROUNDS: two-level, no bases: the coarse level = slow modes of the fine smoother S_0 (M vectors, "
                    "Q subspace steps; more rounds: slow modes of the cycle), dense exact solve, built at every energy (hier.slow)")
+    p.add_argument("--cheb", default="", help="ETA,TOL[,DEG]: Chebyshev polynomial of (E S - H + i ETA)^-1 in the fine smoother (hier.cheb), "
+                   "degree from |w|^d <= TOL unless DEG; ETA,exact: (E S - H - Sigma + i ETA)^-1 by a sparse direct solver instead "
+                   "(cuDSS with --gpu, SuperLU on the CPU; one rank); ETA,exact32: cuDSS factors in single precision")
+    p.add_argument("--cheb-mode", default="ras+cheb", choices=["ras+cheb", "cheb+ras", "cheb"], help="with --cheb: one RAS step then one "
+                   "polynomial step (multiplicative), the reverse, or the polynomial alone (no window LUs)")
+    p.add_argument("--cheb-woodbury", action="store_true", help="with --cheb: leads in the polynomial smoother by Woodbury (setup rank x d products)")
+    p.add_argument("--cheb-rank-tol", type=float, default=1e-6, help="relative singular value cut of Sigma for --cheb-woodbury")
     p.add_argument("--halo", default="1", help="x halo of the level windows per merge (comma list, the rest: all coupled blocks)")
     p.add_argument("--mu", default="-0.15,0.8", help="contour window relative to Ec, or several: M1,M2[,NPTS[,WEIGHT]]:... "
                    "(rho = weighted sum)")
@@ -125,6 +132,12 @@ def run(a, comm):
         raise SystemExit("--dV: the bases of the inputs are not in --cache (run without --dV first)" if a.dV_bases == "reuse" else
                          "--dV-bases build: --cache already holds bases (of the inputs?): give an empty folder")
     h.bottom_kind = a.bottom
+    if a.cheb:
+        w = a.cheb.split(",")
+        exact = w[1] if len(w) > 1 and w[1].startswith("exact") else None
+        v = [float(x) for x in w if not x.startswith("exact")]
+        h.cheb = dict(mode=a.cheb_mode, eta=v[0], tol=exact or (v[1] if len(v) > 1 else 0.3), deg=int(v[2]) if len(v) > 2 else 0,
+                      woodbury=a.cheb_woodbury, rank_tol=a.cheb_rank_tol)
     h.slow_par = tuple(int(v) for v in a.slow.split(",")) if a.slow else None
     rho = not (a.schwarz or h.have_bases())                            # density matrices to build: only then the contour Sigma
     obc.prepare(contours(sl)[0] if rho else [], reals)
@@ -200,7 +213,10 @@ def run(a, comm):
             + (f"; bottom {len(h.bottom_n)} slabs of {max(h.bottom_n)} at most, residual {h.bottom_res:.0e}" if h.bottom_res is not None else "")
             + (f" ({h.bottom_dom}, factors {h.bottom_gb:.1f} GB on the largest rank)" if h.bottom_gb is not None else "")
             + f"; smoothers {h.S0.gb:.1f} + {sum(h.gb.values()):.1f} GB, GPU held per rank {peak()} GB")
-        res["E"][f"{e:.4f}"] = dict(E=z.real, T=T, closed=info, its=its.tolist(), slow=h.slow.info if h.slow is not None else None, res=rs.tolist(), converged=ok, hist=hist, t=dict(h.t), t_energy=time.time() - t0, profile=pf)
+        cheb = dict(h.C.info, nmv_solve=h.C.nmv, nmv_per_it=h.C.nmv / max(1, int(its.sum()))) if h.C is not None else None
+        if cheb:
+            log(f"  cheb: {h.C.nmv} column products in the solve ({cheb['nmv_per_it']:.0f} per column and iteration), setup {h.C.info['nmv_setup']}")
+        res["E"][f"{e:.4f}"] = dict(E=z.real, T=T, closed=info, its=its.tolist(), cheb=cheb, slow=h.slow.info if h.slow is not None else None, res=rs.tolist(), converged=ok, hist=hist, t=dict(h.t), t_energy=time.time() - t0, profile=pf)
         if a.out and comm.rank == 0:
             json.dump(res, open(a.out, "w"), indent=1)
     log(f"done, {time.time() - t00:.0f} s")
