@@ -120,7 +120,9 @@ class Fine:
     def set_energy(self, E, Sig):
         """E S - H - Sigma of the own rows; Sig = (Sigma_L, Sigma_R) numpy (None: no lead)."""
         xp = _xp()
-        a, nl = E * self.s[:self.nnz_own] - self.h[:self.nnz_own], self.part.nloc
+        self.A = None                                                  # the operator of the previous energy first (memory)
+        a, nl = E * self.s[:self.nnz_own], self.part.nloc
+        a -= self.h[:self.nnz_own]
         ip, ix = self.ip[:nl + 1], self.ix[:self.nnz_own]
         if gpu.on:
             import cupyx.scipy.sparse as csp
@@ -137,6 +139,13 @@ class Fine:
         for r, b, S in self.sig:
             y[r] -= S @ g[b]
         return y
+
+    def a0(self, x):
+        """(E S - H) x of the own rows: the closed device, no Sigma (polynomial smoother, hier.cheb)."""
+        xp = _xp()
+        g = xp.zeros((self.n, x.shape[1]), complex)
+        g[self.gidx] = self.ex(x)
+        return c2(self.A @ r2(g))
 
     # ---- fine windows
     def window(self, k, perm=None):

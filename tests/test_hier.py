@@ -447,3 +447,63 @@ def test_dV_drain_bias(env, tmp_path):
         y = np.linalg.solve((dev.A(w["E"], SL, SR) - dH).toarray(), b)[dev.bR]
         T = np.real(np.einsum("ic,ij,jc->", y.conj(), 1j * (SR - SR.conj().T), y))
         assert w["converged"] and abs(T - w["T"]) < 1e-9 and abs(T - r0["E"][e]["T"]) > 1e-4
+
+
+def test_cheb_smoother(env):
+    """Polynomial fine smoother (hier.cheb): C ~ (A0 + i eta)^-1 and, with Woodbury, ~ (A + i eta)^-1 against dense inverses; the
+    cycle with ras+cheb / cheb+ras / cheb alone converges to the same T; 2 ranks: the same iterations."""
+    from qtx_ms.hier.cheb import ChebSmoother
+    d, _, ref = env
+    r = go(d, None, False, "--cheb", "0.5,1e-10", "--cheb-woodbury", "--cheb-rank-tol", "0")
+    h = r["h"]
+    E = next(iter(r["E"].values()))["E"]
+    (SL, SR) = h.dev._sigma(E + 1e-6j)[0]
+    h.fine.set_energy(E, (SL, SR))
+    A0 = (E * h.dev.S - h.dev.H).toarray()
+    X = np.random.default_rng(1).standard_normal((h.dev.n, 3)) + 0j
+    C = ChebSmoother(h.fine, E, (SL, SR), dist.Comm(), 0.5, 1e-10)
+    assert np.abs(C(X) - np.linalg.solve(A0 + 0.5j * np.eye(h.dev.n), X)).max() < 1e-7 * np.abs(X).max()
+    Cw = ChebSmoother(h.fine, E, (SL, SR), dist.Comm(), 0.5, 1e-10, woodbury=True, rank_tol=0)
+    A = h.dev.A(E, SL, SR).toarray()
+    assert np.abs(Cw(X) - np.linalg.solve(A + 0.5j * np.eye(h.dev.n), X)).max() < 1e-7 * np.abs(X).max()
+    for mode in ("ras+cheb", "cheb+ras", "cheb"):
+        q = go(d, None, False, "--cheb", "0.5,0.3", "--cheb-mode", mode, "--cheb-woodbury", "--maxit", "200")
+        rs = dist.ThreadComm.run(2, lambda c: go(d, c, False, "--cheb", "0.5,0.3", "--cheb-mode", mode, "--cheb-woodbury", "--maxit", "200"))
+        for k, v in ref["E"].items():
+            w = q["E"][k]
+            assert w["converged"] and abs(w["T"] - v["T"]) < 1e-8 and w["cheb"]["deg"] > 1
+            assert all(abs(max(x["E"][k]["its"]) - max(w["its"])) <= 1 for x in rs)
+
+
+def test_shifted_direct_smoother(env):
+    """--cheb ETA,exact: (A + i eta)^-1 by SuperLU (CPU) and cuDSS (GPU, refactorization at the second energy) as the fine smoother:
+    the same T and iterations on both; the smoother is the dense shifted inverse; fewer iterations than the polynomial at TOL 0.3."""
+    from qtx_ms import cudss
+    d, _, ref = env
+    args = ("--cheb", "0.5,exact", "--cheb-mode", "cheb", "--maxit", "200")
+    r = go(d, None, False, *args)
+    poly = go(d, None, False, "--cheb", "0.5,0.3", "--cheb-mode", "cheb", "--cheb-woodbury", "--maxit", "200")
+    h = r["h"]
+    E = list(r["E"].values())[-1]["E"]
+    (SL, SR) = h.dev._sigma(E + 1e-6j)[0]
+    X = np.random.default_rng(1).standard_normal((h.dev.n, 2)) + 0j
+    assert np.abs(h.C(X) - np.linalg.solve(h.dev.A(E, SL, SR).toarray() + 0.5j * np.eye(h.dev.n), X)).max() < 1e-10 * np.abs(X).max()
+    for k, v in ref["E"].items():
+        w = r["E"][k]
+        assert w["converged"] and abs(w["T"] - v["T"]) < 1e-8 and w["cheb"]["solver"] == "splu"
+        assert max(w["its"]) <= max(poly["E"][k]["its"])
+    try:
+        gpu.enable()
+    except RuntimeError:
+        pytest.skip("no GPU")
+    try:
+        if not cudss.available():
+            pytest.skip("no cuDSS")
+        g = go(d, None, False, *args)
+        for k, v in r["E"].items():
+            w = g["E"][k]
+            assert w["cheb"]["solver"] == "cudss" and abs(w["T"] - v["T"]) < 1e-8 and abs(max(w["its"]) - max(v["its"])) <= 1
+        X = gpu.cp.asarray(X)
+        assert float(abs(g["h"].C(X) - gpu.cp.asarray(h.C(gpu.asnumpy(X)))).max()) < 1e-10
+    finally:
+        gpu.enable(False)
