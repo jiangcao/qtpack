@@ -475,3 +475,6 @@
 #   main b2d38df on attelas1: unit PASS (153 passed, 15 skipped, 418 s); release PASS (98 s); regress 2808a PASS (T <= 7e-12 vs ref, N equal, its <= ref + 1; 177 s)
 #   main b2d38df on daint (job 5615581, debug, 1 node): unit PASS (885 s), release PASS (137 s), mpi cpu/mpi/nccl PASS (379 s),
 #   regress 2808a 4 GPUs PASS (T <= 6e-12, 50 s); job 24 min. Default for daint CI: normal partition, 1 h (user, 2026-12-12)
+# 2026-12-23 (user): 12 nm, one 4x4 merge vs the production y,x 1e-7 (5458089); code dist_dev33 = main b35c891 (git archive qtx_ms); notes/DECISIONS.md 2026-12-23
+#   UP="4x4:1e-7 4x4:1e-5" CODE=$PWD/dist_dev33 sbatch --exclude=nid006554 envs/daint/hier_12nm_xy.sbatch   # 5701509 (5699124: bad node, hung)
+#     done: 4x4:1e-7 N 248938/105640, its +0.50 55..57 (44.7 s); 4x4:1e-5 N .../70170, its 53..55 (35.5 s), setup 128 s; ref y,x 1e-7 49..51 (43.3 s), y,x 1e-5 140..144
