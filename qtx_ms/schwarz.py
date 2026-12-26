@@ -441,7 +441,36 @@ class FastOp:
         return Y[:, 0] if one else Y
 
 
-def fgmres_block(A, b, x0, prec, tol=1e-8, m=60, clock=None, cb=None, comm=None):
+def _rotate(Hh, R, cs, sn, g, idx, i):
+    """Givens QR of the Hessenberg matrices, column i of the columns idx (all at iteration i): the rotations of the columns
+    before are applied to the new column, a new rotation zeroes H[i + 1, i]; R (upper triangular) and g (rotated beta e_1)
+    are updated. Returns |g[i + 1]| = the GMRES residual norm (as the least-squares solve, O(i) instead of O(i^3))."""
+    col = Hh[idx, :i + 2, i].copy()
+    for k in range(i):
+        c, s = cs[idx, k], sn[idx, k]
+        a, b = col[:, k].copy(), col[:, k + 1].copy()
+        col[:, k] = c * a + s * b
+        col[:, k + 1] = -np.conj(s) * a + c * b
+    a, b = col[:, i], col[:, i + 1]
+    aa, d = np.abs(a), np.hypot(np.abs(a), np.abs(b))
+    ph = np.where(aa > 0, a / np.where(aa > 0, aa, 1), 1)
+    c = np.where(d > 0, aa / np.where(d > 0, d, 1), 1.0)
+    sv = np.where(d > 0, ph * np.conj(b) / np.where(d > 0, d, 1), 0)
+    cs[idx, i], sn[idx, i] = c, sv
+    col[:, i] = c * a + sv * b
+    R[idx, :i + 1, i] = col[:, :i + 1]
+    gi = g[idx, i].copy()
+    g[idx, i], g[idx, i + 1] = c * gi, -np.conj(sv) * gi
+    return np.abs(g[idx, i + 1])
+
+
+def _solve_R(R, g, its):
+    """y of every column: R y = g (upper triangular, its[j] x its[j])."""
+    import scipy.linalg as sla
+    return [sla.solve_triangular(R[j, :n, :n], g[j, :n]) if n else np.zeros(0, complex) for j, n in enumerate(its)]
+
+
+def fgmres_block(A, b, x0, prec, tol=1e-8, m=60, clock=None, cb=None, comm=None, harvest=None):
     """Flexible GMRES for all columns of b at once without diagnostics: every column has its own Krylov space and
     Hessenberg matrix, but A and the preconditioner act on the block of the active columns' newest basis vectors
     (one multi-RHS local solve per window). A column stops when its GMRES residual estimate is below tol |b_j|.
@@ -451,9 +480,10 @@ def fgmres_block(A, b, x0, prec, tol=1e-8, m=60, clock=None, cb=None, comm=None)
     column on contiguous memory. b, x0, A @ and prec: numpy or cupy arrays (Hessenberg and least squares on the host);
     x: an array of b's kind (twin of the release fgmres_block).
     comm (dist.Comm): b, x0, x are the owned rows of this rank; the dot products of all active columns are summed over
-    the ranks in one message per Gram-Schmidt pass (same bits on every rank, so all ranks take the same branches)."""
+    the ranks in one message per Gram-Schmidt pass (same bits on every rank, so all ranks take the same branches).
+    harvest(V, Z, H, its): called with the Arnoldi data of all columns before they are freed (hier.recycle)."""
     if comm is not None and comm.size > 1:
-        return _fgmres_dist(A, b, x0, prec, tol, m, {} if clock is None else clock, cb, comm)
+        return _fgmres_dist(A, b, x0, prec, tol, m, {} if clock is None else clock, cb, comm, harvest)
     clock = {} if clock is None else clock
     def tick(key, t0):
         clock[key] = clock.get(key, 0.0) + time.time() - t0
@@ -464,11 +494,12 @@ def fgmres_block(A, b, x0, prec, tol=1e-8, m=60, clock=None, cb=None, comm=None)
     V = xp.zeros((nc, m + 1, n), complex)
     Z = xp.zeros((nc, m, n), complex)
     Hh = np.zeros((nc, m + 1, m), complex)
+    Rr, cs, sn, g = np.zeros((nc, m, m), complex), np.zeros((nc, m)), np.zeros((nc, m), complex), np.zeros((nc, m + 1), complex)
+    g[:, 0] = beta
     V[:, 0] = (r0 / xp.asarray(np.where(beta > 0, beta, 1))).T
     its = np.zeros(nc, int)
     est = beta / bn
     act = np.where(beta > tol * bn)[0]
-    Y = [np.zeros(0, complex) for _ in range(nc)]
     for i in range(m):
         if len(act) == 0:
             break
@@ -480,36 +511,38 @@ def fgmres_block(A, b, x0, prec, tol=1e-8, m=60, clock=None, cb=None, comm=None)
         for jj, j in enumerate(act):
             wj = w[:, jj].copy()
             Vj = V[j, :i + 1]
-            for _ in range(2):                                  # classical Gram-Schmidt, twice
-                h = Vj.conj() @ wj
+            for _ in range(2):                                  # classical Gram-Schmidt, twice (V_j^H w without a copy of V_j)
+                h = (Vj @ wj.conj()).conj()
                 wj -= h @ Vj
                 Hh[j, :i + 1, i] += gpu.asnumpy(h)
             hn = float(xp.linalg.norm(wj))
             Hh[j, i + 1, i] = hn
             if hn > 0:
                 V[j, i + 1] = wj / hn
-            e1 = np.zeros(i + 2, complex)
-            e1[0] = beta[j]
-            Y[j] = np.linalg.lstsq(Hh[j, :i + 2, :i + 1], e1, rcond=None)[0]
             its[j] = i + 1
-            est[j] = np.linalg.norm(Hh[j, :i + 2, :i + 1] @ Y[j] - e1) / bn[j]
+            est[j] = _rotate(Hh, Rr, cs, sn, g, np.array([j]), i)[0] / bn[j]
             if est[j] > tol and hn > 0:
                 keep.append(j)
         act = np.array(keep, int)
         tick("orth", t0)
         if cb is not None:
             cb(i, est)
+    Y = _solve_R(Rr, g, its)
     x = x0.copy()
     for j in range(nc):
         if its[j]:
             x[:, j] += xp.asarray(Y[j]) @ Z[j, :its[j]]
+    if harvest is not None:
+        harvest(V, Z, Hh, its)
     del V, Z
     t0 = time.time(); res = gpu.asnumpy(xp.linalg.norm(b - A @ x, axis=0)) / bn; tick("matvec", t0)
     return x, its, res
 
 
-def _fgmres_dist(A, b, x0, prec, tol, m, clock, cb, comm):
-    """fgmres_block on distributed vectors."""
+def _fgmres_dist(A, b, x0, prec, tol, m, clock, cb, comm, harvest=None, cap0=32):
+    """fgmres_block on distributed vectors. The Krylov bases V, Z grow with the iterations (capacity doubled, from cap0), so a
+    chunk of many columns does not hold maxit vectors per column; Gram-Schmidt one sum over the ranks per pass; least squares
+    by Givens rotations (_rotate)."""
     def tick(key, t0):
         clock[key] = clock.get(key, 0.0) + time.time() - t0
     xp = gpu.xp_of(b)
@@ -517,52 +550,62 @@ def _fgmres_dist(A, b, x0, prec, tol, m, clock, cb, comm):
     norm = lambda X: np.sqrt(comm.sum(gpu.asnumpy((xp.abs(X) ** 2).sum(axis=0)))) if X.shape[1] else np.zeros(0)
     t0 = time.time(); r0 = b - A @ x0; tick("matvec", t0)
     beta, bn = norm(r0), norm(b)
-    V = xp.zeros((nc, m + 1, n), complex)
-    Z = xp.zeros((nc, m, n), complex)
+    cap = min(m, cap0)
+    V = xp.zeros((nc, cap + 1, n), complex)
+    Z = xp.zeros((nc, cap, n), complex)
     Hh = np.zeros((nc, m + 1, m), complex)
+    Rr, cs, sn, g = np.zeros((nc, m, m), complex), np.zeros((nc, m)), np.zeros((nc, m), complex), np.zeros((nc, m + 1), complex)
+    g[:, 0] = beta
     V[:, 0] = (r0 / xp.asarray(np.where(beta > 0, beta, 1))).T
+    del r0
     its = np.zeros(nc, int)
     est = beta / bn
     act = np.where(beta > tol * bn)[0]
-    Y = [np.zeros(0, complex) for _ in range(nc)]
     for i in range(m):
         if len(act) == 0:
             break
+        if i == cap:                                            # grow the bases
+            cap = min(m, 2 * cap)
+            V2 = xp.zeros((nc, cap + 1, n), complex); V2[:, :i + 1] = V[:, :i + 1]; V = V2
+            Z2 = xp.zeros((nc, cap, n), complex); Z2[:, :i] = Z[:, :i]; Z = Z2
+            del V2, Z2
         t0 = time.time(); zb = xp.asarray(prec(xp.ascontiguousarray(V[act, i].T))); tick("prec", t0)
         Z[act, i] = zb.T
-        t0 = time.time(); w = xp.ascontiguousarray(xp.asarray(A @ zb).T); tick("matvec", t0)    # rows = columns of A zb
+        t0 = time.time(); Az = xp.asarray(A @ zb); tick("matvec", t0)
         t0 = time.time()
-        for _ in range(2):                                      # classical Gram-Schmidt, twice
-            h = xp.stack([V[j, :i + 1].conj() @ w[jj] for jj, j in enumerate(act)])
-            h = comm.sum(gpu.asnumpy(h))
-            for jj, j in enumerate(act):
-                w[jj] -= xp.asarray(h[jj]) @ V[j, :i + 1]
-                Hh[j, :i + 1, i] += h[jj]
-        hn = norm(w.T)
-        keep = []
-        for jj, j in enumerate(act):
-            Hh[j, i + 1, i] = hn[jj]
-            if hn[jj] > 0:
-                V[j, i + 1] = w[jj] / hn[jj]
-            e1 = np.zeros(i + 2, complex)
-            e1[0] = beta[j]
-            Y[j] = np.linalg.lstsq(Hh[j, :i + 2, :i + 1], e1, rcond=None)[0]
-            its[j] = i + 1
-            est[j] = np.linalg.norm(Hh[j, :i + 2, :i + 1] @ Y[j] - e1) / bn[j]
-            if est[j] > tol and hn[jj] > 0:
-                keep.append(j)
-        act = np.array(keep, int)
+        w = xp.ascontiguousarray(Az.T)                          # rows = active columns
+        del Az, zb
+        w0, sel = norm(w.T), np.arange(len(act))
+        for pas in range(2):                                    # classical Gram-Schmidt; a second pass only for the columns whose norm fell
+            h = xp.stack([(V[act[jj], :i + 1] @ w[jj].conj()).conj() for jj in sel])     # below 0.7 of it (DGKS); V_j^H w without a copy
+            h = gpu.asnumpy(comm.sum(h))
+            for q, jj in enumerate(sel):
+                w[jj] -= xp.asarray(h[q]) @ V[act[jj], :i + 1]
+            Hh[act[sel], :i + 1, i] += h
+            hn = norm(w.T)
+            if pas == 0:
+                sel = np.where(hn < 0.7 * w0)[0]
+                if len(sel) == 0:
+                    break
+        Hh[act, i + 1, i] = hn
+        V[act, i + 1] = w * xp.asarray(np.where(hn > 0, 1 / np.where(hn > 0, hn, 1), 0))[:, None]
+        del w
+        its[act] = i + 1
+        est[act] = _rotate(Hh, Rr, cs, sn, g, act, i) / bn[act]
+        act = act[(est[act] > tol) & (hn > 0)]
         tick("orth", t0)
         if cb is not None:
             cb(i, est)
+    Y = _solve_R(Rr, g, its)
     x = x0.copy()
     for j in range(nc):
         if its[j]:
             x[:, j] += xp.asarray(Y[j]) @ Z[j, :its[j]]
+    if harvest is not None:
+        harvest(V, Z, Hh, its)
     del V, Z
     t0 = time.time(); res = norm(b - A @ x) / bn; tick("matvec", t0)
     return x, its, res
-
 
 def fgmres_restart(A, b, x0, prec, tol=1e-8, m=60, maxit=1000, clock=None, cb=None, log=None):
     """Restarted block FGMRES(m) with frozen columns: cycles of fgmres_block on the still active columns only. After
@@ -924,3 +967,118 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def fgmres_bl(A, b, x0, prec, tol=1e-8, m=60, clock=None, cb=None, comm=None, restarts=4):
+    """Block FGMRES (_fgmres_bl1) restarted from x while the TRUE residual of a column is above tol |b_j| (the estimate of
+    the Arnoldi relation can drift below it when the basis loses orthogonality): at most restarts more cycles, m iterations
+    in all. Returns x, iterations per column (all equal), true relative residuals; restarts per call in clock["restarts"]."""
+    clock = {} if clock is None else clock
+    x, its, res = _fgmres_bl1(A, b, x0, prec, tol, m, clock, cb, comm)
+    done = int(its[0])
+    for _ in range(restarts):
+        if res.max() <= tol or done >= m:
+            break
+        clock["restarts"] = clock.get("restarts", 0) + 1
+        cb2 = None if cb is None else (lambda j, est, d=done: cb(d + j, est))
+        x, its, res = _fgmres_bl1(A, b, x, prec, tol, m - done, clock, cb2, comm)
+        done += int(its[0])
+    return x, np.full(b.shape[1], done, int), res
+
+
+def _fgmres_bl1(A, b, x0, prec, tol=1e-8, m=60, clock=None, cb=None, comm=None):
+    """Block flexible GMRES: one Krylov space for all columns of b (block Arnoldi on the block of the residuals), so the
+    slow directions found by one column serve all of them, and A and the preconditioner always act on the whole block.
+    Iteration j: Z_j = prec(V_j), W = A Z_j, two passes of block classical Gram-Schmidt against V_0..V_j (one sum over the
+    ranks each), V_j+1 H_j+1,j = W by a Gram-matrix QR (twice; directions below 1e-8 of the largest are dropped, so the
+    block may shrink: the condition number of a kept block stays below 1e8, where the Gram QR twice is orthogonal to eps). The block Hessenberg matrix is triangularized as it grows (one dense unitary per step), so the
+    residual norm of every column is known after each iteration; all columns stop together when every column is below
+    tol |b_j| (or the block is exhausted). Returns x, iterations per column (all equal), true relative residuals.
+    Storage: lists of the blocks V_j (complex128) and Z_j (dtype of prec's output), (n, p_j) each: no reallocation.
+    comm (dist.Comm): b, x0, x are the owned rows of this rank."""
+    clock = {} if clock is None else clock
+
+    def tick(key, t0):
+        clock[key] = clock.get(key, 0.0) + time.time() - t0
+    xp = gpu.xp_of(b)
+    S = (lambda v: v) if comm is None or comm.size == 1 else comm.sum
+    dot = lambda X, Y: gpu.asnumpy(S(xp.ascontiguousarray(X.conj().T) @ Y))   # X^H Y over the ranks (host)
+    norm = lambda X: np.sqrt(np.maximum(np.real(np.diag(dot(X, X))), 0.0))
+
+    def bqr(W):
+        """W = Q Hn, Q orthonormal (n x r), Hn (r x p): Gram matrix, twice."""
+        lam, Q = np.linalg.eigh(dot(W, W))
+        keep = lam > 1e-16 * max(lam.max(), 1e-300)
+        Q, lam = Q[:, keep], lam[keep]
+        Vn = W @ xp.asarray(Q / np.sqrt(lam))
+        Hn = (Q * np.sqrt(lam)).conj().T
+        lam2, Q2 = np.linalg.eigh(dot(Vn, Vn))
+        lam2 = np.maximum(lam2, 1e-300)
+        Vn = Vn @ xp.asarray(Q2 / np.sqrt(lam2))
+        return Vn, (Q2 * np.sqrt(lam2)).conj().T @ Hn
+
+    n, nc = b.shape
+    t0 = time.time(); r0 = b - A @ x0; tick("matvec", t0)
+    bn = norm(b)
+    bs = np.where(bn > 0, bn, 1)
+    t0 = time.time()
+    V0, S0 = bqr(r0)
+    del r0
+    V, Z = [V0], []
+    s = [0, V0.shape[1]]                                               # row offsets of the blocks
+    cap = max(8 * nc, 64)
+    G = np.zeros((cap, nc), complex)                                   # rotated right-hand side of the least-squares problem
+    G[:s[1]] = S0
+    R = np.zeros((cap, cap), complex)                                  # triangular factor of the block Hessenberg matrix
+    Qs = []
+    est = np.linalg.norm(S0, axis=0) / bs
+    tick("orth", t0)
+    its = 0
+    if est.max() > tol:
+        for j in range(m):
+            t0 = time.time(); zb = xp.asarray(prec(xp.ascontiguousarray(V[j]))); tick("prec", t0)
+            Z.append(zb)
+            t0 = time.time(); W = xp.asarray(A @ zb); tick("matvec", t0)
+            t0 = time.time()
+            H = np.zeros((s[j + 1], W.shape[1]), complex)
+            for _ in range(2):                                         # block CGS2, one sum over the ranks per pass
+                Wh = xp.ascontiguousarray(W.conj().T)
+                h = gpu.asnumpy(S(xp.concatenate([(Wh @ Vi).conj().T for Vi in V], axis=0)))
+                del Wh
+                for i, Vi in enumerate(V):
+                    W -= Vi @ xp.asarray(h[s[i]:s[i + 1]])
+                H += h
+            Vn, Hn = bqr(W)
+            del W
+            r = Vn.shape[1]
+            if s[j + 1] + r > cap:                                     # grow the host arrays
+                c2 = max(2 * cap, s[j + 1] + r)
+                G2 = np.zeros((c2, nc), complex); G2[:cap] = G; G = G2
+                R2 = np.zeros((c2, c2), complex); R2[:cap, :cap] = R; R = R2
+                cap = c2
+            V.append(Vn)
+            s.append(s[j + 1] + r)
+            col = np.vstack([H, Hn])                                   # block column j of the Hessenberg matrix, rows 0..s_j+2
+            for i, Qi in enumerate(Qs):                                # earlier rotations: rows s_i .. s_i+2
+                col[s[i]:s[i + 2]] = Qi.conj().T @ col[s[i]:s[i + 2]]
+            Qj, Rt = np.linalg.qr(col[s[j]:s[j + 2]], mode="complete")
+            col[s[j]:s[j + 2]] = Rt
+            Qs.append(Qj)
+            G[s[j]:s[j + 2]] = Qj.conj().T @ G[s[j]:s[j + 2]]
+            R[:s[j + 1], s[j]:s[j + 1]] = col[:s[j + 1]]
+            its = j + 1
+            est = np.linalg.norm(G[s[j + 1]:s[j + 2]], axis=0) / bs
+            tick("orth", t0)
+            if cb is not None:
+                cb(j, est)
+            if est.max() <= tol or r == 0:
+                break
+    x = x0.astype(complex, copy=True)
+    if its:
+        k = s[its]
+        Y = sla.solve_triangular(R[:k, :k], G[:k])
+        for i in range(its):                                           # x += Z Y, one block at a time (Z may be complex64)
+            x += Z[i].astype(complex, copy=False) @ xp.asarray(Y[s[i]:s[i + 1]])
+    del V, Z
+    t0 = time.time(); res = norm(b - A @ x) / bs; tick("matvec", t0)
+    return x, np.full(nc, its, int), res

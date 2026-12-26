@@ -478,3 +478,12 @@
 # 2026-12-23 (user): 12 nm, one 4x4 merge vs the production y,x 1e-7 (5458089); code dist_dev33 = main b35c891 (git archive qtx_ms); notes/DECISIONS.md 2026-12-23
 #   UP="4x4:1e-7 4x4:1e-5" CODE=$PWD/dist_dev33 sbatch --exclude=nid006554 envs/daint/hier_12nm_xy.sbatch   # 5701509 (5699124: bad node, hung)
 #     done: 4x4:1e-7 N 248938/105640, its +0.50 55..57 (44.7 s); 4x4:1e-5 N .../70170, its 53..55 (35.5 s), setup 128 s; ref y,x 1e-7 49..51 (43.3 s), y,x 1e-5 140..144
+#   UP="4x4:1e-5 4x4:1e-7" CODE=$PWD/dist_dev33 sbatch --nodes=2 -p debug -t 00:30:00 --exclude=nid006554 envs/daint/hier_12nm_xy.sbatch   # 5709227, 8 GPUs
+#     done: 4x4:1e-5 its +0.50 53..55, 71.0 s per energy (y,x 1e-7 8 GPUs 5468515: 90.2 s); 4x4:1e-7 GPU OOM on 8 GPUs
+# 2026-12-24: capstor purge removed .tools/python, .tools/uv-venv, release/qtx_modespace files -> rebuilt (envs/daint/setup.sh; mpi4py==4.1.2 mpich==5.0.2 nvidia-nccl-cu13==2.32.6)
+# 2026-12-26 (user): hard energies as cheap as the easy ones, < 20 s per energy on 2 nodes; branch recycle; notes/DECISIONS.md 2026-12-26
+#   UP=4x4:1e-5 CODE=$PWD/dist_devNN VARIANTS="tag=opts;..." sbatch --nodes=2 --exclude=nid006554 envs/daint/hier_12nm_xy.sbatch
+#   5714275 dist_dev36: blk108 = --block --chunk 108 --prec-a32 --schur-rows 17.7 / 17.3 / 20.3 s (14 / 12 / 16 its) at Ec + 0.15 / 0.30 / 0.50
+#     (5709227: 25.8 / 34.3 / 71.0 s); rc36 --recycle negative (42.6 s at 0.50)
+#   5715521, 5716040 dist_dev37/38: --reuse 0.05 / 0.1 / 0.2: reused energies 6.3..8.0 s, same its; --reuse-bottom 34..79 its, not converged
+#   5716692 dist_dev40: --reuse 0.35 17.4 / 5.3 / 10.8 s; 0.40..0.50 step 0.01 with --reuse 0.2 mean 8.7 s per energy (5x); --win-balance no gain

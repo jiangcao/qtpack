@@ -507,3 +507,179 @@ def test_shifted_direct_smoother(env):
         assert float(abs(g["h"].C(X) - gpu.cp.asarray(h.C(gpu.asnumpy(X)))).max()) < 1e-10
     finally:
         gpu.enable(False)
+
+
+@pytest.mark.parametrize("sel", ["small", "far"])
+def test_recycle(env, sel):
+    """Krylov recycling over chunks of one column: the same T, no more iterations in all; with ranks the same its."""
+    d, _, ref = env
+    base = go(d, None, False, "--chunk", "1")
+    r = go(d, None, False, "--chunk", "1", "--recycle", f"2,8,{sel}")
+    for k, v in base["E"].items():
+        w = r["E"][k]
+        assert w["converged"] and abs(w["T"] - v["T"]) < 1e-9
+        assert sum(w["its"]) <= sum(v["its"]) and w["recycle"]
+        print(sel, k, v["its"], w["its"])
+    rs = dist.ThreadComm.run(2, lambda c: go(d, c, True, "--chunk", "1", "--recycle", f"2,8,{sel}"))
+    for q in rs:
+        for k, w in r["E"].items():
+            assert abs(q["E"][k]["T"] - w["T"]) < 1e-9 and q["E"][k]["its"] == w["its"]
+
+
+def test_pipeline(env):
+    """--pipeline (factors of the next energy on a second thread and communicator): T and its as without; 1 and 2 ranks."""
+    d, _, ref = env
+    base = go(d)
+    r = go(d, None, False, "--pipeline")
+    rs = dist.ThreadComm.run(2, lambda c: go(d, c, True, "--pipeline"))
+    for q in [r] + rs:
+        for k, v in base["E"].items():
+            w = q["E"][k]
+            assert w["converged"] and abs(w["T"] - v["T"]) < 1e-10 and w["its"] == v["its"]
+    assert any("(overlapped)" in key for key in r["E"][sorted(r["E"])[-1]]["t"])
+
+
+def test_schur_rows(env):
+    """--schur-rows: window rows by the Schur complement; T as without, its within 1."""
+    d, _, ref = env
+    base = go(d)
+    r = go(d, None, False, "--schur-rows")
+    for k, v in base["E"].items():
+        w = r["E"][k]
+        assert w["converged"] and abs(w["T"] - v["T"]) < 1e-9 and abs(max(w["its"]) - max(v["its"])) <= 1
+        print("schur", k, max(v["its"]), max(w["its"]))
+
+
+@pytest.mark.parametrize("size", [1, 3])
+def test_bottom_c64(env, size):
+    """--bottom-c64: the bottom factors in single precision; T as the double ones, its within 1."""
+    d, _, ref = env
+    for q in dist.ThreadComm.run(size, lambda c: go(d, c, True, "--bottom", "bt", "--bottom-c64")):
+        for k, v in ref["E"].items():
+            w = q["E"][k]
+            assert w["converged"] and abs(w["T"] - v["T"]) < 1e-8 and abs(max(w["its"]) - max(v["its"])) <= 1
+
+
+def test_level_smoother_off(env):
+    """--level-smoother off: T as with it (more its allowed)."""
+    d, _, ref = env
+    r = go(d, None, False, "--level-smoother", "off", "--maxit", "200")
+    for k, v in ref["E"].items():
+        w = r["E"][k]
+        assert w["converged"] and abs(w["T"] - v["T"]) < 1e-8
+        print("nosmooth", k, max(v["its"]), max(w["its"]))
+
+
+@pytest.mark.parametrize("chunk", [0, 2, 4])
+def test_block(env, chunk):
+    """--block (one Krylov space per chunk): T as the per-column FGMRES, no more iterations; 2 ranks: the same T and its."""
+    d, _, ref = env
+    extra = ("--chunk", str(chunk)) if chunk else ()
+    r = go(d, None, False, "--block", *extra)
+    for k, v in ref["E"].items():
+        w = r["E"][k]
+        assert w["converged"] and abs(w["T"] - v["T"]) < 1e-8 and max(w["its"]) <= max(v["its"])
+        print("block", chunk, k, max(v["its"]), max(w["its"]))
+    for q in dist.ThreadComm.run(2, lambda c: go(d, c, True, "--block", *extra)):
+        for k, w in r["E"].items():
+            assert abs(q["E"][k]["T"] - w["T"]) < 1e-10 and q["E"][k]["its"] == w["its"]
+
+
+def test_spmm_kernel(env):
+    """GPU: the row-major CSR kernel as cuSPARSE (kernel check < 1e-12); --prec-a32: T as in double, its within 1."""
+    d, _, ref = env
+    try:
+        gpu.enable()
+    except RuntimeError:
+        pytest.skip("no GPU")
+    try:
+        from qtx_ms.hier.spmm import spmm
+        import scipy.sparse as sp
+        import cupyx.scipy.sparse as csp
+        rng = np.random.default_rng(3)
+        M = sp.random(300, 500, 0.05, format="csr", random_state=4)
+        A = csp.csr_matrix(M)
+        for k in (1, 7, 40, 70):
+            x = rng.standard_normal((500, k))
+            for dt, tol in ((np.float64, 1e-13), (np.float32, 1e-5)):
+                y = spmm(A.indptr, A.indices, A.data.astype(dt), gpu.cp.asarray(x.astype(dt)))
+                assert np.abs(gpu.asnumpy(y) - M @ x).max() < tol * np.abs(M @ x).max()
+        base = go(d, None, False, "--spmm", "cusparse")
+        for args in ((), ("--prec-a32",)):
+            r = go(d, None, False, *args)
+            assert r["h"].fine.kernel and r["h"].fine.kernel_err < 1e-12
+            for k, v in base["E"].items():
+                w = r["E"][k]
+                assert w["converged"] and abs(w["T"] - v["T"]) < 1e-8 and abs(max(w["its"]) - max(v["its"])) <= 1
+                print("spmm", args, k, max(v["its"]), max(w["its"]))
+        r = go(d, None, False, "--block", "--prec-a32")                 # block FGMRES on the GPU
+        for k, v in base["E"].items():
+            w = r["E"][k]
+            assert w["converged"] and abs(w["T"] - v["T"]) < 1e-8 and max(w["its"]) <= max(v["its"])
+            print("spmm block", k, max(v["its"]), max(w["its"]))
+    finally:
+        gpu.enable(False)
+
+
+@pytest.mark.parametrize("bottom", [False, True])
+def test_reuse(env, bottom):
+    """--reuse 1: every energy runs with the smoothers (--reuse-bottom: and the bottom LU) of the first one; FGMRES keeps T exact.
+    2 ranks: the same T and its."""
+    d, _, ref = env
+    extra = ("--reuse", "1.0") + (("--reuse-bottom",) if bottom else ())
+    r = go(d, None, False, *extra)
+    first = min(float(k) for k in ref["E"])
+    assert r["h"].reused is not None and abs(r["h"].reused - r["E"][f"{first:.4f}"]["E"]) < 1e-12
+    for k, v in ref["E"].items():
+        w = r["E"][k]
+        assert w["converged"] and abs(w["T"] - v["T"]) < 1e-8
+        print("reuse", bottom, k, max(v["its"]), max(w["its"]))
+    for q in dist.ThreadComm.run(2, lambda c: go(d, c, True, *extra)):
+        for k, w in r["E"].items():
+            assert abs(q["E"][k]["T"] - w["T"]) < 1e-10 and q["E"][k]["its"] == w["its"]
+
+
+def test_win_balance(env):
+    """--win-balance (smoother windows off the most loaded ranks, fewest moves): balance itself; 3 ranks: the same T and its as without."""
+    from qtx_ms.hier.plan import balance
+    assert balance([8.0, 1.0, 1.0, 6.0], [0, 0, 0, 0], 2) == [1, 0, 0, 0]
+    assert balance([1.0, 1.0], [1, 0], 2) == [1, 0]
+    assert balance([1.0] * 4, [0] * 4, 2) == [1, 1, 0, 0]
+    d, _, _ = env
+    a = dist.ThreadComm.run(3, lambda c: go(d, c, True, "--win-balance", "0"))
+    b = dist.ThreadComm.run(3, lambda c: go(d, c, True, "--win-balance", "1"))
+    moved = sum(w.owner != w.sowner for L in b[0]["h"].plan.levels[1:] for w in L.wins)
+    print("windows moved", moved)
+    for p, q in zip(a, b):
+        for k, w in p["E"].items():
+            assert abs(q["E"][k]["T"] - w["T"]) < 1e-10 and abs(max(q["E"][k]["its"]) - max(w["its"])) <= 1
+    c = str(d / "wb_cache")                                           # second run: balanced by the cached basis sizes
+    first = dist.ThreadComm.run(3, lambda cm: go(d, cm, True, "--cache", c))
+    again = dist.ThreadComm.run(3, lambda cm: go(d, cm, True, "--cache", c))
+    assert "bases" not in first[0]["h"].plan.balance_by and set(again[0]["h"].plan.balance_by) == {"bases"}
+    for q in again:
+        for k, w in a[0]["E"].items():
+            assert abs(q["E"][k]["T"] - w["T"]) < 1e-10 and abs(max(q["E"][k]["its"]) - max(w["its"])) <= 1
+
+
+def test_fgmres_bl_restart(monkeypatch):
+    """fgmres_bl: converged by the true residual; a cycle that stops early (here: cut to 3 iterations) is restarted from x."""
+    from qtx_ms import schwarz
+    rng = np.random.default_rng(5)
+    n = 120
+    A = np.diag(np.linspace(1, 50, n)) + 0.3 * rng.standard_normal((n, n)) + 1j * 0.1 * rng.standard_normal((n, n))
+    b = rng.standard_normal((n, 6)) + 0j
+    Dinv = 1 / np.diag(A)
+    prec = lambda v: Dinv[:, None] * v
+    x, its, res = schwarz.fgmres_bl(A, b, np.zeros_like(b), prec, 1e-10, 100)
+    assert res.max() <= 1e-10 and np.abs(A @ x - b).max() / np.abs(b).max() < 1e-8
+    real, calls = schwarz._fgmres_bl1, []
+
+    def first_short(A_, b_, x0, p, tol, m, *r):
+        calls.append(m)
+        return real(A_, b_, x0, p, tol, min(m, 3) if len(calls) == 1 else m, *r)
+    monkeypatch.setattr(schwarz, "_fgmres_bl1", first_short)
+    clock = {}
+    x2, its2, res2 = schwarz.fgmres_bl(A, b, np.zeros_like(b), prec, 1e-10, 100, clock=clock)
+    assert len(calls) >= 2 and clock["restarts"] >= 1 and res2.max() <= 1e-10 and its2[0] <= 100
+    print("bl", its[0], its2[0], calls)

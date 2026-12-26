@@ -13,6 +13,7 @@ class Win:
 
     def __init__(self, blocks, parents, owner):
         self.blocks, self.parents, self.owner = blocks, parents, owner
+        self.sowner = owner                                            # rank of its smoother factor (Plan: balanced by cost)
 
 
 class Level:
@@ -60,14 +61,49 @@ def merge(L, axis, halo):
     return N
 
 
-class Plan:
-    """levels [None, L_1, .., L_K]; need_pairs[k][r], need_U[k][r]: the pairs / bases of level k rank r works with."""
+BALANCE = True                                                         # smoother windows to ranks by cost (run.py --win-balance)
 
-    def __init__(self, G, grid, owner, ups, lead_cores, size):
+
+def balance(costs, owners, size):
+    """Fewest moves: from the owners, the window of the most loaded rank whose move to the least loaded one lowers the larger
+    of the two loads most, while the maximum load drops (windows stay near their data: halo copies)."""
+    out, load = list(owners), np.zeros(size)
+    for g, c in enumerate(costs):
+        load[out[g]] += c
+    for _ in range(len(costs)):
+        hi, lo = int(np.argmax(load)), int(np.argmin(load))
+        cand = [g for g in range(len(costs)) if out[g] == hi and costs[g] > 0]
+        if not cand:
+            break
+        g = min(cand, key=lambda g: (max(load[hi] - costs[g], load[lo] + costs[g]), g))
+        if max(load[hi] - costs[g], load[lo] + costs[g]) >= load[hi] * (1 - 1e-9):
+            break
+        out[g] = lo
+        load[hi] -= costs[g]
+        load[lo] += costs[g]
+    return out
+
+
+class Plan:
+    """levels [None, L_1, .., L_K]; need_pairs[k][r], need_U[k][r]: the pairs / bases of level k rank r works with.
+    csize: orbitals per fine core; with BALANCE the smoothers of windows (Win.sowner) move off the most loaded ranks by the cost
+    (basis size of its blocks, from the cache, else orbitals)^3 (balance: fewest moves); its basis stays on the owner."""
+
+    def __init__(self, G, grid, owner, ups, lead_cores, size, csize=None, sizes=None):
         self.size, self.levels = size, [None, Level(1, None, grid, G, owner, np.arange(len(owner)))]
         for axis, halo in ups:
             self.levels.append(merge(self.levels[-1], axis, halo))
         self.K = len(self.levels) - 1
+        if BALANCE and csize is not None and size > 1:
+            for k in range(1, self.K):
+                L = self.levels[k]
+                no = sizes(k, L.n) if sizes is not None else None              # cached basis sizes, else orbitals
+                self.balance_by = getattr(self, "balance_by", []) + ["bases" if no is not None else "orbitals"]
+                if no is None:
+                    no = np.bincount(L.of_core, weights=np.asarray(csize, float), minlength=L.n)
+                sw = balance([float(no[w.blocks].sum()) ** 3 for w in L.wins], [w.owner for w in L.wins], size)
+                for w, r in zip(L.wins, sw):
+                    w.sowner = r
         self.lead_cores = lead_cores                                   # [cores of the left face, of the right face]
         R = range(size)
         self.need_pairs = [None] + [[set() for _ in R] for _ in range(self.K)]
@@ -85,6 +121,7 @@ class Plan:
             for w in L.wins:
                 p = L.inside(w.blocks)
                 self.need_pairs[k][w.owner].update(p)
+                self.need_pairs[k][w.sowner].update(p)
                 self.uses[k] += len(p)
             for I, J in N.pairs:
                 p = {(min(a, b), max(a, b)) for a in N.kids[I] for b in N.kids[J] if L.G[a, b]}
@@ -120,6 +157,9 @@ class Plan:
             if L.wins:
                 s += (f"; used {self.uses[k]} times by {len(L.wins)} windows ({sum(len(w.parents) for w in L.wins)} parents, "
                       f"{min(len(w.blocks) for w in L.wins)}..{max(len(w.blocks) for w in L.wins)} blocks) and level {k + 1}")
+                by = getattr(self, "balance_by", [])
+                s += (f"; smoother windows per rank {[sum(w.sowner == r for w in L.wins) for r in range(self.size)]}"
+                      + (f" (balanced by {by[k - 1]})" if k - 1 < len(by) else ""))
             log(s)
 
 

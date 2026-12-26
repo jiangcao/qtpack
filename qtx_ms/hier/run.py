@@ -31,6 +31,10 @@ def parse(argv=None):
     p.add_argument("--bottom", default="bt", choices=["bt", "btrep", "dense"], help="exact solve of the deepest level: "
                    "block-tridiagonal LU over the x positions, distributed over domains of slabs with a separator system on one rank (bt, "
                    "default), the same LU replicated on every rank (btrep), or dense LU")
+    p.add_argument("--bottom-c64", action="store_true", help="--bottom bt: factors formed in double precision, kept and applied in single "
+                   "precision (half the memory and bytes per solve)")
+    p.add_argument("--level-smoother", default="on", choices=["on", "off"], help="off: no RAS smoother on the levels between the fine and the "
+                   "deepest one (no window factors there; the V-cycle is S_0, coarse correction, S_0)")
     p.add_argument("--schwarz", action="store_true", help="no coarse level: the preconditioner is one application of S_0")
     p.add_argument("--slow", default="", help="M,Q,ROUNDS: two-level, no bases: the coarse level = slow modes of the fine smoother S_0 (M vectors, "
                    "Q subspace steps; more rounds: slow modes of the cycle), dense exact solve, built at every energy (hier.slow)")
@@ -53,9 +57,29 @@ def parse(argv=None):
                    "(--obc beyn; c = 0: the right Sigma reused too)")
     p.add_argument("--dV-bases", default="reuse", choices=["reuse", "build"], help="with --dV: reuse the bases of the inputs (must be in "
                    "--cache), or build new ones of H + dV (reference; --cache must not hold bases yet: its files carry the tag of the inputs)")
+    p.add_argument("--recycle", default="", help="K[,KMAX[,SEL]]: Krylov recycling over the chunks of one energy (hier.recycle): K harmonic Ritz "
+                   "vectors of A M^-1 from the slowest column of every chunk deflate the preconditioner of the next chunks, at most KMAX "
+                   "(default 10 K); SEL small (smallest |theta|, default) or far (farthest from 1)")
+    p.add_argument("--pipeline", action="store_true", help="factor energy n + 1 (set_energy: S0, level smoothers, bottom LU) on a second "
+                   "thread, device stream and communicator while energy n is solved (MPI: needs MPI_THREAD_MULTIPLE)")
+    p.add_argument("--schur-rows", action="store_true", help="window inverse rows (S0, level smoothers) by the Schur complement of the "
+                   "other rows (windows complex symmetric): ~35 %% fewer flops than LU + row solves, less accurate (hier.fine.inverse_rows)")
     p.add_argument("--tol", type=float, default=1e-10)
     p.add_argument("--maxit", type=int, default=100)
     p.add_argument("--chunk", type=int, default=0)
+    p.add_argument("--prec-a32", action="store_true", help="the fine products inside the preconditioner in single precision (float32 "
+                   "copy of E S - H, complex64 halo); the FGMRES product stays double")
+    p.add_argument("--spmm", choices=("kernel", "cusparse"), default="kernel", help="GPU fine product: row-major CSR kernel (hier.spmm, "
+                   "checked against cuSPARSE at the first energy) or cupy / cuSPARSE")
+    p.add_argument("--bottom-check", choices=("first", "all", "none"), default="first", help="residual of a random bottom solve: at the first "
+                   "energy only (default), at every energy, never")
+    p.add_argument("--win-balance", type=int, default=1, help="1: level smoother windows move off the most loaded ranks by cost (orbitals^3, "
+                   "fewest moves; hier.plan.balance), 0: on the owner of their parents")
+    p.add_argument("--reuse", type=float, default=0.0, help="dE [eV]: keep the smoothers (S_0, level smoothers) of the energy they were "
+                   "built at for every later energy within dE of it (the V-cycle is only a preconditioner: FGMRES stays exact); 0: off")
+    p.add_argument("--reuse-bottom", action="store_true", help="with --reuse: keep the bottom LU too (A_K of the build energy)")
+    p.add_argument("--prefetch", type=int, default=1, help="1: load Sigma and the injection of energy n + 1 on a CPU thread while n is solved")
+    p.add_argument("--block", action="store_true", help="block FGMRES: one Krylov space shared by all columns of a chunk (schwarz.fgmres_bl)")
     p.add_argument("--fgmres-log", type=int, default=0, help="log the residual estimate every k iterations")
     p.add_argument("--gpu", action="store_true")
     p.add_argument("--dist", default="", choices=["", "mpi", "nccl", "auto"])
@@ -100,7 +124,7 @@ def to_orbitals(V, norb, perm=None):
 
 
 def run(a, comm):
-    from ..schwarz import CapSchwarz, fgmres_block
+    from ..schwarz import CapSchwarz, fgmres_block, fgmres_bl
     log, t00, xp = mb.log, time.time(), _xp()
     if a.dev_store:
         inp, dev = devstore.load(a.dev_store, source=a.inputs)
@@ -113,6 +137,10 @@ def run(a, comm):
     if not a.schwarz:
         log("contours: " + ", ".join(f"Ec {m1 - Ec:+.2f}..{m2 - Ec:+.2f} ({n} points, weight {w:g})" for m1, m2, n, w in sl))
     log(f"{name}: {dev.n} orbitals, Ec {Ec:.4f} eV, {comm.size} ranks, {gpu.describe()}")
+    from . import fine as finemod
+    finemod.SCHUR = a.schur_rows
+    from . import plan as planmod
+    planmod.BALANCE = bool(a.win_balance)
     sw = CapSchwarz(dev, inp, *(float(v) for v in a.cap.split(",")), spacing=a.cap_spacing, tov=a.cap_tov,
                     split=[int(v) for v in a.cap_split.split(",")] if a.cap_split else None)
     dV, shift = None, 0.0
@@ -131,7 +159,10 @@ def run(a, comm):
     if dV is not None and not a.schwarz and h.have_bases() != (a.dV_bases == "reuse"):
         raise SystemExit("--dV: the bases of the inputs are not in --cache (run without --dV first)" if a.dV_bases == "reuse" else
                          "--dV-bases build: --cache already holds bases (of the inputs?): give an empty folder")
-    h.bottom_kind = a.bottom
+    h.bottom_kind, h.bottom_c64, h.level_smoother = a.bottom, a.bottom_c64, a.level_smoother == "on"
+    h.prec32 = h.fine.single = a.prec_a32
+    h.fine.kernel = a.spmm == "kernel"
+    h.bottom_check = a.bottom_check
     if a.cheb:
         w = a.cheb.split(",")
         exact = w[1] if len(w) > 1 and w[1].startswith("exact") else None
@@ -143,34 +174,84 @@ def run(a, comm):
     obc.prepare(contours(sl)[0] if rho else [], reals)
     if not a.schwarz:
         h.setup()
+    rc = None
+    if a.recycle:
+        from .recycle import Recycle
+        w = a.recycle.split(",")
+        rc = Recycle(comm, int(w[0]), int(w[1]) if len(w) > 1 else 10 * int(w[0]), w[2] if len(w) > 2 else "small", log=log)
+    if a.block and a.recycle:
+        log("--block: recycling is not used (one Krylov space per chunk already)")
+        rc = None
     peak = lambda: comm.allgather(round(gpu.cp.get_default_memory_pool().total_bytes() / 2 ** 30, 1) if gpu.on else 0.0)
     log("setup " + ", ".join(f"{k} {v:.1f}" for k, v in h.t.items()) + f" s; total {time.time() - t00:.0f} s; GPU held per rank {peak()} GB")
     f, res = h.fine, dict(Ec=Ec, args=vars(a), N=[h.N[k] for k in sorted(h.N)], t_setup=dict(h.t), E={})
     part = f.part
     iL, iR = (np.where(part.gown[b] == comm.rank)[0] for b in (dev.bL, dev.bR))
-    for e, z in zip(dEs, reals):
+    pipe = bool(a.pipeline) and not a.schwarz and len(dEs) > 1
+    if pipe:                                                           # the factors of the next energy while this one is solved
+        comm2 = comm.dup()
+        stream = gpu.cp.cuda.Stream(non_blocking=True) if gpu.on else None
+        dev_id = gpu.cp.cuda.runtime.getDevice() if gpu.on else None
+        log("pipeline: the factors of energy n + 1 on a second thread, stream and communicator while energy n is solved")
+    nxt = None
+    h.reuse_dE, h.reuse_bottom = a.reuse, a.reuse_bottom
+    if a.reuse and (pipe or a.schwarz):
+        log("--reuse: not with --pipeline / --schwarz, off")
+        h.reuse_dE = 0.0
+    loadf = lambda z: ([obc.sigma(z, 0), obc.sigma(z, 1)], None if a.obc == "closed" else obc.inject(z))
+    pre = None
+    if a.prefetch and not pipe and len(reals) > 1:
+        import concurrent.futures as cf
+        pool = cf.ThreadPoolExecutor(1)
+        pre = pool.submit(loadf, reals[0])
+    for n_, (e, z) in enumerate(zip(dEs, reals)):
         t0 = time.time()
-        h.t = {}
-        Sig = [obc.sigma(z, 0), obc.sigma(z, 1)]
+        fresh = nxt is None
+        loaded = None
+        if pre is not None:
+            loaded = pre.result()
+            pre = pool.submit(loadf, reals[n_ + 1]) if n_ + 1 < len(reals) else None
+        if fresh:
+            hc = h
+            hc.t = {}
+            Sig = loaded[0] if loaded is not None else [obc.sigma(z, 0), obc.sigma(z, 1)]
+        else:
+            hc, Sig = nxt.result()
+            nxt = None
+            hc.t["wait for the factors"] = time.time() - t0
         closed, nL = a.obc == "closed", len(dev.bL)
         if closed:                                                     # unit vectors of the left contact face: entry J[c] of column c
             J = np.arange(nL) if not 0 < a.rhs_cols < nL else np.linspace(0, nL - 1, a.rhs_cols).round().astype(int)
             nb = len(J)
         else:
-            B = obc.inject(z)
+            B = loaded[1] if loaded is not None and fresh else obc.inject(z)
             nb = B.shape[1]
             if nb == 0:                                                # no incoming channel (below the lead band edge): T = 0
                 log(f"Ec {e:+.3f}: T 0, no incoming channel")
                 res["E"][f"{e:.4f}"] = dict(E=z.real, T=0.0, closed={}, its=[], slow=None, res=[], converged=True, hist=[], t={},
                                            t_energy=time.time() - t0)
                 continue
-        h.tick("load", t0)
-        h.set_energy(z.real, Sig, a.schwarz)
+        if fresh:
+            hc.tick("load", t0)
+            hc.tm = hc.fine.tm = {} if a.profile else None               # setup timers of the factors (GPU synchronised)
+            hc.set_energy(z.real, Sig, a.schwarz)
+            if n_ == 0 and gpu.on:
+                ke = "-" if hc.fine.kernel_err is None else f"{hc.fine.kernel_err:.0e}"
+                log(f"fine product: {'row-major CSR kernel' if hc.fine.kernel else 'cuSPARSE'} (kernel vs cuSPARSE {ke})"
+                    + (", single precision inside the preconditioner" if hc.fine.A32 is not None else ""))
+        if pipe and n_ + 1 < len(reals):
+            nxt = _Bg(_factor, h, comm2, stream, dev_id, reals[n_ + 1], obc, a)
         prof, clock = ({}, {}) if a.profile else (None, None)
-        h.prof = h.fine.prof = prof
+        hc.prof = hc.fine.prof = prof
         t, ys, yl, its, rs, ch = time.time(), [], [], [], [], a.chunk or nb
+        if rc is not None:
+            rc.reset()
+        prec = hc.prec if rc is None else rc.wrap(hc.prec)
         hist = []
-        for k in range(0, nb, ch):
+        starts = list(range(0, nb, ch))
+        if a.block and len(starts) > 1 and nb - starts[-1] < ch // 2:   # a small last block converges slowly: into the one before
+            starts.pop()
+        for k, k1 in zip(starts, starts[1:] + [nb]):
             hist.append([])
 
             def cb(i, est, k=k):
@@ -178,22 +259,29 @@ def run(a, comm):
                 if a.fgmres_log and (i + 1) % a.fgmres_log == 0:
                     log(f"    columns {k}..: it {i + 1}: residual est max {est.max():.1e}, median {np.median(est):.1e}")
             if closed:
-                Bk = np.zeros((nL, len(J[k:k + ch])), complex)
-                Bk[J[k:k + ch], np.arange(Bk.shape[1])] = 1
+                Bk = np.zeros((nL, len(J[k:k1])), complex)
+                Bk[J[k:k1], np.arange(Bk.shape[1])] = 1
             else:
-                Bk = B[:, k:k + ch]
+                Bk = B[:, k:k1]
             bk = xp.zeros((part.nloc, Bk.shape[1]), complex)
             bk[xp.asarray(part.gloc[dev.bL[iL]])] = xp.asarray(Bk[iL])
-            x, i, r = fgmres_block(_Synced(f) if a.profile else f, bk, h.slow(bk) if h.slow is not None else xp.zeros_like(bk), h.prec, a.tol, a.maxit, cb=cb, comm=comm,
-                                   clock=clock)
+            Af, x0 = _Synced(hc.fine) if a.profile else hc.fine, hc.slow(bk) if hc.slow is not None else xp.zeros_like(bk)
+            if a.block:
+                ck = {} if clock is None else clock
+                x, i, r = fgmres_bl(Af, bk, x0, prec, a.tol, a.maxit, cb=cb, comm=comm, clock=ck)
+                if ck.pop("restarts", 0):
+                    log(f"  block FGMRES: restarted from x (true residual above tol), {int(i[0])} its in all")
+            else:
+                x, i, r = fgmres_block(Af, bk, x0, prec, a.tol, a.maxit, cb=cb, comm=comm,
+                                       clock=clock, harvest=rc.harvest if rc is not None and k1 < nb else None)
             its.append(i), rs.append(r)
             for out, face, ii in [(ys, dev.bR, iR)] + ([(yl, dev.bL, iL)] if closed else []):
                 y = xp.zeros((len(face), x.shape[1]), complex)
                 y[xp.asarray(ii)] = x[xp.asarray(part.gloc[face[ii]])]
                 out.append(y)
             del x
-        h.tick("solve", t)
-        pf = _profile(h, comm, clock, prof, its, log, e) if a.profile else None
+        hc.tick("solve", t)
+        pf = _profile(hc, comm, clock, prof, its, log, e) if a.profile else None
         its, rs, T, info = np.concatenate(its), np.concatenate(rs), None, {}
         y = comm.sum(xp.concatenate(ys, axis=1))
         if closed:                                                     # A is real symmetric: so is G_c (the sampled block of it)
@@ -209,19 +297,66 @@ def run(a, comm):
             what = f"T {T:.10f}"
         ok = bool(rs.max() < 10 * a.tol)
         log(f"Ec {e:+.3f}: {what}, {nb} columns, its {its.min()}..{its.max()}, res {rs.max():.0e}" + ("" if ok else " ** NOT CONVERGED **")
-            + f"; energy {time.time() - t0:.1f} s: " + ", ".join(f"{k} {v:.1f}" for k, v in h.t.items())
-            + (f"; bottom {len(h.bottom_n)} slabs of {max(h.bottom_n)} at most, residual {h.bottom_res:.0e}" if h.bottom_res is not None else "")
-            + (f" ({h.bottom_dom}, factors {h.bottom_gb:.1f} GB on the largest rank)" if h.bottom_gb is not None else "")
-            + f"; smoothers {h.S0.gb:.1f} + {sum(h.gb.values()):.1f} GB, GPU held per rank {peak()} GB")
-        cheb = dict(h.C.info, nmv_solve=h.C.nmv, nmv_per_it=h.C.nmv / max(1, int(its.sum()))) if h.C is not None else None
+            + f"; energy {time.time() - t0:.1f} s: " + ", ".join(f"{k} {v:.1f}" for k, v in hc.t.items())
+            + (f"; bottom {len(hc.bottom_n)} slabs of {max(hc.bottom_n)} at most, residual {hc.bottom_res:.0e}" if hc.bottom_res is not None and getattr(hc, "bottom_res_now", True) else "")
+            + (f" ({hc.bottom_dom}, factors {hc.bottom_gb:.1f} GB on the largest rank)" if hc.bottom_gb is not None else "")
+            + f"; smoothers {hc.S0.gb:.1f} + {sum(hc.gb.values()):.1f} GB, GPU held per rank {peak()} GB"
+            + (f"; smoothers{' and bottom' if hc.reused_bottom else ''} of Ec {e + hc.reused - z.real:+.3f} reused"
+               if getattr(hc, "reused", None) is not None else ""))
+        if rc is not None:
+            log(f"  recycle: max its per chunk {[int(np.max(v)) for v in np.split(its, range(ch, nb, ch))]}, N {rc.N}")
+        cheb = dict(hc.C.info, nmv_solve=hc.C.nmv, nmv_per_it=hc.C.nmv / max(1, int(its.sum()))) if hc.C is not None else None
         if cheb:
-            log(f"  cheb: {h.C.nmv} column products in the solve ({cheb['nmv_per_it']:.0f} per column and iteration), setup {h.C.info['nmv_setup']}")
-        res["E"][f"{e:.4f}"] = dict(E=z.real, T=T, closed=info, its=its.tolist(), cheb=cheb, slow=h.slow.info if h.slow is not None else None, res=rs.tolist(), converged=ok, hist=hist, t=dict(h.t), t_energy=time.time() - t0, profile=pf)
+            log(f"  cheb: {hc.C.nmv} column products in the solve ({cheb['nmv_per_it']:.0f} per column and iteration), setup {hc.C.info['nmv_setup']}")
+        res["E"][f"{e:.4f}"] = dict(E=z.real, T=T, closed=info, its=its.tolist(), cheb=cheb, slow=hc.slow.info if hc.slow is not None else None,
+                                   recycle=rc.info if rc is not None else None, res=rs.tolist(), converged=ok, hist=hist, t=dict(hc.t), t_energy=time.time() - t0, profile=pf)
         if a.out and comm.rank == 0:
             json.dump(res, open(a.out, "w"), indent=1)
     log(f"done, {time.time() - t00:.0f} s")
     res["h"] = h
     return res
+
+
+class _Bg:
+    """f(*x) on a thread of its own with a 256 MB stack (the threaded LU of OpenBLAS overflows the default one); result() joins."""
+    def __init__(self, f, *x):
+        import threading
+        self.out = self.err = None
+        old = threading.stack_size(256 << 20)
+        try:
+            self.th = threading.Thread(target=self._run, args=(f,) + x, daemon=True)
+            self.th.start()
+        finally:
+            threading.stack_size(old)
+
+    def _run(self, f, *x):
+        try:
+            self.out = f(*x)
+        except BaseException as e:                                     # noqa: BLE001
+            self.err = e
+
+    def result(self):
+        self.th.join()
+        if self.err is not None:
+            raise self.err
+        return self.out
+
+
+def _factor(h, comm2, stream, dev_id, z, obc, a):
+    """set_energy of a clone of h at z on this (second) thread: own device stream, collectives on comm2; timers marked."""
+    import contextlib
+    if gpu.on:
+        gpu.cp.cuda.Device(dev_id).use()
+    hc, t0 = h.clone(comm2), time.time()
+    with stream if stream is not None else contextlib.nullcontext():
+        Sig = [obc.sigma(z, 0), obc.sigma(z, 1)]
+        hc.tick("load", t0)
+        hc.tm = hc.fine.tm = {} if a.profile else None
+        hc.set_energy(z.real, Sig, a.schwarz)
+        if stream is not None:
+            stream.synchronize()
+    hc.t = {f"{k} (overlapped)": v for k, v in hc.t.items()}
+    return hc, Sig
 
 
 class _Synced:
@@ -238,16 +373,9 @@ class _Synced:
 def _profile(h, comm, clock, prof, its, log, e):
     """Log the parts of the solve: max and mean over the ranks; the least-squares solves of FGMRES replayed with their sizes."""
     h.prof = h.fine.prof = None
-    lst = time.time()
-    rng = np.random.default_rng(0)
-    for n in np.concatenate(its):                                      # one lstsq of (i + 2) x (i + 1) per column and iteration
-        for i in range(int(n)):
-            M = rng.standard_normal((i + 2, i + 1)) + 1j * rng.standard_normal((i + 2, i + 1))
-            np.linalg.lstsq(M, np.eye(i + 2, 1, dtype=complex)[:, 0], rcond=None)
-    lst = time.time() - lst
     mine = {f"FGMRES {k}": (v, 0) for k, v in clock.items()}
+    mine.update({f"setup{k}": v for k, v in (h.tm or {}).items()})
     mine.update(prof)
-    mine["FGMRES least squares (replay, inside orth)"] = (lst, 0)
     allr = comm.allgather(mine)
     keys = list(mine)
     rows = []

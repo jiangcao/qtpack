@@ -176,6 +176,10 @@ class Comm:
                 for a, b in zip(recvs.get(p, []), row.get(self.rank, [])):
                     a[...] = b
 
+    def dup(self):
+        """A second communicator over the same ranks, for a thread of its own (collective). One rank: a new Comm."""
+        return Comm()
+
     def share(self, U, owner):
         """Complete a list of blocks: U[b] given on rank owner[b] (numpy), returned on every rank (numpy)."""
         if self.size == 1:
@@ -200,6 +204,17 @@ class MPIComm(Comm):
 
     def abort(self):
         self.c.Abort(1)
+
+    def dup(self):
+        """MPI Dup without NCCL (device arrays go through the host): used by a second thread while this one runs NCCL;
+        needs MPI_THREAD_MULTIPLE (Cray MPICH: MPICH_MAX_THREAD_SAFETY=multiple)."""
+        if self.MPI.Query_thread() != self.MPI.THREAD_MULTIPLE:
+            raise RuntimeError("a second communicator for a thread needs MPI_THREAD_MULTIPLE (export MPICH_MAX_THREAD_SAFETY=multiple)")
+        c = MPIComm.__new__(MPIComm)
+        c.MPI, c.c = self.MPI, self.c.Dup()
+        c.rank, c.size, c.local_rank, c.local_size = self.rank, self.size, self.local_rank, self.local_size
+        c.want_nccl, c.nccl = False, None
+        return c
 
     def allgather(self, x):
         return self.c.allgather(x)
@@ -265,6 +280,13 @@ class ThreadComm(Comm):
     def __init__(self, rank, size, shared):
         self.rank, self.size, self.sh = rank, size, shared
 
+    def dup(self):
+        with self.sh["lock"]:
+            nd = self.sh.setdefault("ndup", [0] * self.size)
+            i, nd[self.rank] = nd[self.rank], nd[self.rank] + 1
+            d = self.sh.setdefault(("dup", i), dict(slot=[None] * self.size, bar=threading.Barrier(self.size), lock=threading.Lock()))
+        return ThreadComm(self.rank, self.size, d)
+
     def allgather(self, x):
         self.sh["slot"][self.rank] = x
         self.sh["bar"].wait(300)
@@ -274,7 +296,7 @@ class ThreadComm(Comm):
 
     @staticmethod
     def run(size, f):
-        sh = dict(slot=[None] * size, bar=threading.Barrier(size))
+        sh = dict(slot=[None] * size, bar=threading.Barrier(size), lock=threading.Lock())
         out, err = [None] * size, []
 
         def go(r):

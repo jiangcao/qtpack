@@ -1,13 +1,14 @@
 """Numerical part of the hierarchy. Once for all energies (setup): bases U_k, S_k and H_k of the block pairs, projected CAPs and lead
 faces. Per energy (set_energy): window factors of every level, A_k rows, LU of the deepest level. cycle(): V-cycle, single precision
 below the fine operator."""
-import hashlib, json, os, time
+import copy, hashlib, json, os, time
 import numpy as np
 import scipy.sparse as sp
 
 from .. import dist, gpu
 from .. import msbasis as mb
-from .fine import Fine, _xp, c2, inverse_rows, r2
+from . import fine as finemod
+from .fine import stamp, Fine, _xp, c2, inverse_rows, r2
 from .obc import contours
 from .plan import Plan, swap
 from .slow import Slow
@@ -104,27 +105,45 @@ class Hier:
         self.fine = f = Fine(dev, sw, owner, comm, v)
         self.tick("fine rows", t)
         lead = [np.unique(f.lab[b]) for b in (dev.bL, dev.bR)]
-        self.plan = p = Plan(f.G, (np.arange(nw) // ny, np.arange(nw) % ny), owner, [(a, h) for a, _, h in ups], lead, comm.size)
-        self.K, self.lv = p.K, p.levels
-        t = time.time()
-        self.cap = {}                                                  # CAPs of the own windows: (ramp orbitals, P S P)
-        for k in range(1, self.K):
-            for g, w in enumerate(self.lv[k].wins):
-                if w.owner == comm.rank:
-                    self.cap[k, g] = self._cap(k, w)
-        p.add_chains(comm, [(np.unique(f.lab[c[0]]), k) for (k, _), c in self.cap.items() if c is not None])
-        self.tick("cap", t)
-        p.report(log)
         self.dir = None
         if cache:
             tag = json.dumps([name, dev.n, sw.s, sw.d, [len(i) for i in sw.idx], ups, cut1]
                              + ([list(sl[0][:2]), sl[0][2]] if len(sl) == 1 and sl[0][3] == 1 else [[list(c) for c in sl]]) + ["hier1"] + ([obc.model] if obc.model in ("beyn", "closed") else []))
             self.dir = os.path.join(cache, "hier_" + hashlib.sha1(tag.encode()).hexdigest()[:12])
             os.makedirs(self.dir, exist_ok=True)
+
+        def sizes(k, n):
+            """Basis sizes of the n level-k blocks from the cached bases (array headers), None if one is missing."""
+            fs = [self._file(k, b) for b in range(n)] if self.dir else []
+            if not fs or not all(os.path.exists(x) for x in fs):
+                return None
+            return np.array([np.load(x, mmap_mode="r").shape[1] for x in fs], float)
+        self.plan = p = Plan(f.G, (np.arange(nw) // ny, np.arange(nw) % ny), owner, [(a, h) for a, _, h in ups], lead, comm.size,
+                             csize=[len(c) for c in f.cores], sizes=sizes)
+        self.K, self.lv = p.K, p.levels
+        t = time.time()
+        self.cap = {}                                                  # CAPs of the own windows: (ramp orbitals, P S P)
+        for k in range(1, self.K):
+            for g, w in enumerate(self.lv[k].wins):
+                if comm.rank in (w.owner, w.sowner):
+                    self.cap[k, g] = self._cap(k, w)
+        p.add_chains(comm, [(np.unique(f.lab[c[0]]), k) for (k, _), c in self.cap.items() if c is not None])
+        self.tick("cap", t)
+        p.report(log)
         self.cached = True
         self.prof = None                                               # dict: timers of the preconditioner parts (run.py --profile)
         self.U, self.r, self.off, self.N = {}, {}, {}, {}
         self.SH, self.Y, self.part, self.order, self.capw, self.trans, self.halo = {}, {}, {}, {}, {}, {}, {}
+        self._smx, self.pipe, self.comm_main, self.bottom_c64, self.level_smoother, self.prec32 = {}, False, comm, False, True, False                               # halo plans of the level smoothers (energy independent); a clone
+
+    def clone(self, comm):
+        """Another energy's factors while this one is used (run.py --pipeline): shares everything energy independent (bases,
+        pairs, plans), own fine operator and factors; collectives of set_energy on comm (another communicator, another thread)."""
+        h = copy.copy(self)
+        h.fine = copy.copy(self.fine)
+        h.comm, h.t, h.tm, h.prof, h.pipe = comm, {}, None, None, True
+        h.S0 = h.A = h.S = h.lu = h.bottom = h.slow = h.C = None
+        return h
 
     def tick(self, key, t0):
         sync()
@@ -348,7 +367,7 @@ class Hier:
             order = np.concatenate([np.setdiff1d(w.blocks, P), P]).astype(int)
             o = offs(self.r[k][order])
             self.order[k].append((order, o, int(self.r[k][P].sum())))
-            if w.owner != self.comm.rank:
+            if self.comm.rank not in (w.owner, w.sowner):
                 continue
             self.capw[k, g] = []
             if self.cap[k, g] is None:
@@ -442,15 +461,27 @@ class Hier:
     def set_energy(self, E, Sig, schwarz=False):
         """Factors at the energy E (schwarz: of S_0 only, no level is used); Sig = (Sigma_L, Sigma_R), numpy, on every rank."""
         xp = _xp()
+        dE, frz = getattr(self, "reuse_dE", 0.0), getattr(self, "_frz", None)
+        keep = bool(dE > 0 and frz is not None and not schwarz and self.cheb is None and not self.slow_par and not self.pipe
+                    and abs(E - frz["E"]) <= dE * (1 + 1e-9))     # --reuse: the smoothers (and bottom) of a nearby energy
+        keepb = keep and getattr(self, "reuse_bottom", False)
+        self.reused = frz["E"] if keep else None
+        self.reused_bottom = keepb
+        if not keep:
+            self._frz = frz = None                                     # the old factors go before the new ones are built
         self.S0 = self.A = self.S = self.lu = self.bottom = self.slow = None
-        gpu.free()
+        if not self.pipe:                                              # a clone: the other thread's blocks stay cached
+            gpu.free()
         t = time.time()
         self.fine.set_energy(E, Sig)
         self.tick("fine operator", t)
         t = time.time()
         cb = self.cheb
-        self.S0 = self.fine.smoother(E, Sig) if cb is None or cb["mode"] != "cheb" else None
-        self.tick("S0", t)
+        if keep:
+            self.S0 = frz["S0"]
+        else:
+            self.S0 = self.fine.smoother(E, Sig) if cb is None or cb["mode"] != "cheb" else None
+            self.tick("S0", t)
         if cb is not None:
             t = time.time()
             if cb["tol"] in ("exact", "exact32"):
@@ -471,18 +502,33 @@ class Hier:
             t = time.time()
             sg = [Y.T @ (xp.asarray(Sig[s]) @ Y) if Sig[s] is not None else xp.zeros((Y.shape[1],) * 2, complex) for s, (Y, _, _) in enumerate(self.Y[k])]
             if k == self.K:
-                dict(bt=self._bottom_dist, btrep=self._bottom_bt, dense=self._bottom)[self.bottom_kind](E, sg)
-                self.tick("bottom LU", t)
+                if keepb:
+                    self.lu, self.bottom = frz["lu"], frz["bottom"]
+                    self.bottom_res_now = False
+                else:
+                    dict(bt=self._bottom_dist, btrep=self._bottom_bt, dense=self._bottom)[self.bottom_kind](E, sg)
+                    self.tick("bottom LU", t)
                 break
+            if not self.level_smoother:
+                self.S[k] = None
+                continue
             sg = [x.astype(C8) for x in sg]
             A = {p: (E * X[0] - X[1]).astype(F4) for p, X in self.SH[k].items()}
             self.A[k] = self._operator(k, A, sg)
             self.tick("A_k", t)
             t = time.time()
-            self.S[k] = self._smoother(k, A, sg)
-            self.tick("level smoothers", t)
+            if keep:
+                self.S[k] = frz["S"][k]
+            else:
+                self.S[k] = self._smoother(k, A, sg)
+                self.tick("level smoothers", t)
             del A, sg
-            gpu.free()
+            if not self.pipe:
+                gpu.free()
+        if keep:
+            self.gb = dict(frz["gb"])
+        elif dE > 0 and not schwarz and not self.pipe:
+            self._frz = dict(E=E, S0=self.S0, S=dict(self.S), gb=dict(self.gb), lu=self.lu, bottom=self.bottom)
 
     def _fine_smoother(self, mode, ras, C):
         """Fine smoother with the polynomial C: alone ("cheb") or one step of each, multiplicative ("ras+cheb": RAS first)."""
@@ -525,17 +571,25 @@ class Hier:
     def _smoother(self, k, A, sg):
         """RAS on A_k: one window inverse (rows of the parents' blocks) per window."""
         xp, L, part, me = _xp(), self.lv[k], self.part[k], self.comm.rank
-        mine = [g for g, w in enumerate(L.wins) if w.owner == me]
+        mine = [g for g, w in enumerate(L.wins) if w.sowner == me]
+        tm, tg = getattr(self, "tm", None), f"  level {k} smoother setup:"
+        t = time.time()
+        if tm is not None:
+            gpu.sync()
         ent = lambda g, P: self.entries(k, P)
         wr = {}
         for g in mine:
             order, o, npr = self.order[k][g]
             wr[g] = order[np.searchsorted(o, o[-1] - npr):]
         cat = lambda xs: np.concatenate(xs) if xs else np.zeros(0, int)
-        ex = dist.Exch(part, cat([self.entries(k, self.order[k][g][0]) for g in mine]))
-        ez = dist.Exch(part, cat([self.entries(k, wr[g]) for g in mine]))
+        if k not in self._smx:                                         # collective: built at the first energy only
+            self._smx[k] = (dist.Exch(part, cat([self.entries(k, self.order[k][g][0]) for g in mine])),
+                            dist.Exch(part, cat([self.entries(k, wr[g]) for g in mine])))
+        ex, ez = self._smx[k]
+        t = stamp(tm, f"{tg} halo plan", t) if tm is not None else t
         ops = []
         for g in mine:
+            t0 = stamp(tm, "", 0.0) if tm is not None else 0.0
             order, o, npr = self.order[k][g]
             n, pos = int(o[-1]), {int(b): q for q, b in enumerate(order)}
             M = xp.zeros((n, n), C8, order="F")
@@ -548,7 +602,7 @@ class Hier:
                 M[a, b] += 1j * xp.asarray(C)
             for side, p, c in self._window_lead(k, order, o):
                 M[p[:, None], p] -= sg[side][c[:, None], c]
-            R = inverse_rows(M, xp.arange(n - npr, n))
+            R = inverse_rows(M, xp.arange(n - npr, n), tm, tg, t0, sym=finemod.SCHUR)
             del M
             ops.append((xp.asarray(ex.pos[self.entries(k, order)]), xp.asarray(ez.pos[self.entries(k, wr[g])]), R))
         self.gb[k] = sum(R.nbytes for _, _, R in ops) / 2 ** 30
@@ -717,6 +771,8 @@ class Hier:
         xp, k, L, comm, me = _xp(), self.K, self.lv[self.K], self.comm, self.comm.rank
         bp = self._bottom_plan()
         sl, o, n, at, sep, ranks, hold, d = (bp[q] for q in ("sl", "o", "n", "at", "sep", "ranks", "hold", "d"))
+        tm, tg = getattr(self, "tm", None), "  bottom setup:"
+        t = stamp(tm, "", 0.0) if tm is not None else 0.0
         p, r = len(bp["dom"]), self.r[k]
         pairs = {**self.SH[k], **swap(comm, self.SH[k], bp["needs"], lambda q: L.owner[q[0]], lambda q: (2, int(r[q[0]]), int(r[q[1]])), float, xp)}
 
@@ -738,6 +794,7 @@ class Hier:
                             M[o[a][pi]:o[a][pi + 1], o[b][pj]:o[b][pj + 1]] -= sg[side][ol[p_]:ol[p_ + 1], ol[q_]:ol[q_ + 1]]
             return M
         fac, cpl, cont, gb = None, {}, {}, 0.0
+        t = stamp(tm, f"{tg} pairs to the domains", t)
         if d is not None:
             a0, a1 = bp["dom"][d]
             I = list(range(a0, a1))
@@ -761,6 +818,7 @@ class Hier:
                     cont["C", d, "LR"] = -(cpl["LA"] @ Z[0])
                 del Z
             gb += sum(x.nbytes for f in fac for x in f) + sum(x.nbytes for x in cpl.values())
+        t = stamp(tm, f"{tg} domain LU + coupling", t)
         sfac = None
         if p > 1:
             def shape(q):
@@ -770,22 +828,32 @@ class Hier:
                         "RL": (n[sR], n[sL]) if sL is not None and sR is not None else None}[q[2]]
             need = [bp["ck"] if q == hold else [] for q in range(comm.size)]
             got = swap(comm, cont, need, lambda q: ranks[q[1]], shape, complex, xp)
+            t = stamp(tm, f"{tg} contributions to the separator rank (waits)", t)
             if me == hold:
                 C = {**cont, **got}
                 sfac = tri_factor([block(s, s) + C["C", j, "RR"] + C["C", j + 1, "LL"] for j, s in enumerate(sep)],
                                   [C["C", j + 1, "LR"] for j in range(p - 2)], [C["C", j + 1, "RL"] for j in range(p - 2)])
                 gb += sum(x.nbytes for f in sfac for x in f)
             del got
+            t = stamp(tm, f"{tg} separator LU", t)
         del cont, pairs
-        gpu.free()
+        dt = C8 if self.bottom_c64 else complex                        # --bottom-c64: factors kept (and applied) in single precision
+        if dt is C8:
+            c8 = lambda f: None if f is None else tuple([None if x is None else x.astype(C8) for x in lst] for lst in f)
+            fac, sfac, cpl = c8(fac), c8(sfac), {key: v.astype(C8) for key, v in cpl.items()}
+            gb /= 2
+        if not self.pipe:
+            gpu.free()
         self.bottom_gb = max(comm.allgather(gb / 2 ** 30))
         exin, exout, dpart, pos, dpos = bp["exin"], bp["exout"], bp["dpart"], bp["pos"], bp["dpos"]
+
+        cm = self.comm_main                                            # the apply runs on the main thread
 
         def solve(rl):
             """Local rows of r (part of level K) -> local rows of x, complex."""
             nc = rl.shape[1]
             xr = exin(rl)
-            ys = {a: xr[pos[a]].astype(complex) for a in bp["mine"]}
+            ys = {a: xr[pos[a]].astype(dt) for a in bp["mine"]}
             g, y = {}, None
             if d is not None:
                 a0, a1 = bp["dom"][d]
@@ -794,18 +862,18 @@ class Hier:
                     g["g", d, "L"] = -(cpl["LA"] @ y[0])
                 if "RA" in cpl:
                     g["g", d, "R"] = -(cpl["RA"] @ y[-1])
-            xd = xp.zeros((dpart.nloc, nc), complex)
+            xd = xp.zeros((dpart.nloc, nc), dt)
             xs = {}
             if p > 1:
                 need = [bp["gk"] if q == hold else [] for q in range(comm.size)]
                 gs = lambda q: (n[bp["sid"](q[1])[0 if q[2] == "L" else 1]], nc)
-                G = {**g, **swap(comm, g, need, lambda q: ranks[q[1]], gs, complex, xp)}
+                G = {**g, **swap(cm, g, need, lambda q: ranks[q[1]], gs, dt, xp)}
                 if me == hold:
                     z = tri_solve(sfac, [ys[s] + G["g", j, "R"] + G["g", j + 1, "L"] for j, s in enumerate(sep)])
                     for j, s in enumerate(sep):
                         xs["x", j] = z[j]
                         xd[dpos[s]] = z[j]
-                xs.update(swap(comm, xs, bp["xneed"], lambda q: hold, lambda q: (n[sep[q[1]]], nc), complex, xp))
+                xs.update(swap(cm, xs, bp["xneed"], lambda q: hold, lambda q: (n[sep[q[1]]], nc), dt, xp))
             if d is not None:
                 a0, a1 = bp["dom"][d]
                 rhs = [ys[a] for a in range(a0, a1)]
@@ -821,8 +889,17 @@ class Hier:
         part = self.part[k]
         rng = np.random.default_rng(0)
         b = xp.asarray(rng.standard_normal((self.N[k], 2)) + 1j * rng.standard_normal((self.N[k], 2)))
-        x = part.gather(solve(b[xp.asarray(part.idx)]))
-        self.bottom_res = self._bottom_residual(E, sg, b, x)
+        chk = getattr(self, "bottom_check", "all")
+        self.bottom_res_now = False                                    # measured at this energy (the log); else the last value is kept
+        if self.pipe:
+            self.bottom_res = None                                     # a clone on another thread: the halos of the solve are on the main communicator
+        elif chk == "none" or (chk == "first" and getattr(self, "_bottom_checked", False)):
+            pass
+        else:
+            self._bottom_checked = self.bottom_res_now = True
+            x = part.gather(solve(b[xp.asarray(part.idx)]))
+            self.bottom_res = self._bottom_residual(E, sg, b, x)
+        stamp(tm, f"{tg} residual check", t)
         self.bottom_n = n
         self.bottom = lambda rl: solve(rl).astype(C8)
 
@@ -859,8 +936,11 @@ class Hier:
         """V-cycle on A_k."""
         if k == self.K:
             return self._t(f"bottom solve (level {k})", self.bottom, r)
-        A, S, (P, PT) = self.A[k], self.S[k], self.trans[k + 1]
         t = self._t
+        if self.S.get(k) is None:                                      # --level-smoother off: the coarse correction alone
+            P, PT = self.trans[k + 1]
+            return t(f"prolong {k + 1}->{k}", P, self.coarse(k + 1, t(f"restrict {k}->{k + 1}", PT, r)))
+        A, S, (P, PT) = self.A[k], self.S[k], self.trans[k + 1]
         z = t(f"smoother level {k}", S, r)
         z = z + t(f"prolong {k + 1}->{k}", P, self.coarse(k + 1, t(f"restrict {k}->{k + 1}", PT, r - t(f"A_{k} product", A, z))))
         return z + t(f"smoother level {k}", S, r - t(f"A_{k} product", A, z))
@@ -873,6 +953,6 @@ class Hier:
         if self.schwarz:
             return z
         P, PT = self.trans[1]
-        fm = lambda v: self.fine @ v
+        fm = lambda v: self.fine.apply(v, single=self.prec32)
         z = z + t("prolong 1->fine", P, self.coarse(1, t("restrict fine->1", PT, (r - t("fine product (in prec)", fm, z)).astype(C8))))
         return z + t("S0 fine smoother", self.S0, r - t("fine product (in prec)", fm, z))

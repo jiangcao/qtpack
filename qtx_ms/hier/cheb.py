@@ -137,7 +137,7 @@ class ShiftedDirect:
         t0, f, n = time.time(), fine, fine.n
         nl = f.part.nloc
         ip, ix = f.ip_h[:nl + 1], gpu.asnumpy(f.ix[:f.nnz_own])
-        a = gpu.asnumpy(f.A.data).astype(complex)          # E S - H of the own rows: Fine.set_energy(E) came first
+        a = gpu.asnumpy(f.a).astype(complex)               # E S - H of the own rows (global columns): Fine.set_energy(E) came first
         A = sp.csr_matrix((a, ix, ip), shape=(n, n)) + 1j * eta * sp.identity(n, format="csr")
         for S, (ii, rl, b) in zip(Sig, f.lead):
             if S is not None:

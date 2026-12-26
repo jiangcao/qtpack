@@ -144,8 +144,9 @@ def solve(a, b):
 
 
 def sync():
+    """Wait for the current stream of this thread (the null stream unless a thread works on its own, hier.run --pipeline)."""
     if on:
-        cp.cuda.Stream.null.synchronize()
+        cp.cuda.get_current_stream().synchronize()
 
 
 def free():
